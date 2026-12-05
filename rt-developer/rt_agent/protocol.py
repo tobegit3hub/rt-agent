@@ -57,6 +57,13 @@ def normalize_task(text: str) -> str:
     return PUNCT_RE.sub("", text or "").lower()
 
 
+HARNESS_RE = re.compile(
+    r"(?:用|使用|走|通过|交给|调用|启用|启动|让)\s*(?:deepseek\s*)?"
+    r"(?:harness|dsh|执行代理|执行引擎|执行器)"
+    r"|(?:harness|dsh)\s*(?:执行|处理|来|帮我)"
+    r"|\b(?:use|run|via|with|through)\b.{0,30}\b(?:harness|dsh)\b",
+    re.IGNORECASE,
+)
 CANCEL_RE = re.compile(
     r"^(?:请|先|帮我|麻烦)?(?:取消|停止|停下来|停一下|别做了|不用做了|算了|别弄了|"
     r"cancel|stop|stopit|nevermind)"
@@ -74,6 +81,11 @@ def is_cancel_request(text: str) -> bool:
     if not compact:
         return False
     return compact in {normalize_task(p) for p in CANCEL_PHRASES} or bool(CANCEL_RE.match(compact))
+
+
+def is_harness_request(text: str) -> bool:
+    """True when the user explicitly asks to use the harness backend."""
+    return bool(HARNESS_RE.search(text or ""))
 
 
 def _message_text(message: Any) -> str:

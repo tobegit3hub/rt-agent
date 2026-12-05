@@ -3,7 +3,13 @@ from __future__ import annotations
 import unittest
 
 from rt_agent.errors import AgentError, ToolLoopExhausted
-from rt_agent.router import History, Router
+from rt_agent.router import (
+    ANNOUNCE_ESCALATE,
+    ANNOUNCE_EXECUTE,
+    ANNOUNCE_HARNESS,
+    History,
+    Router,
+)
 from rt_agent.services import ChatResult, Decision, HarnessResult
 
 
@@ -104,7 +110,8 @@ class FakeTools:
 
 def make_router(decision, execute=None, harness=None, tools=None,
                 history=None, summarize=True, harness_enabled=True,
-                rewriter=None, trace=lambda _msg: None) -> Router:
+                rewriter=None, trace=lambda _msg: None,
+                announce_enabled=True) -> Router:
     return Router(
         decision,
         execute or FakeChat([]),
@@ -115,6 +122,7 @@ def make_router(decision, execute=None, harness=None, tools=None,
         harness_enabled=harness_enabled,
         rewriter=rewriter,
         trace=trace,
+        announce_enabled=announce_enabled,
     )
 
 
@@ -330,6 +338,53 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(result.action, "execute")
         self.assertIn("decision_error", result.meta)
 
+    def test_announces_before_execute(self) -> None:
+        execute = FakeChat([ChatResult(content="完成")])
+        router = make_router(FakeDecision("execute_with_llm"), execute=execute)
+        calls: list[str] = []
+        result = router.route(
+            "给函数加参数校验",
+            announce=lambda text, event: calls.append(text) or True,
+        )
+        self.assertEqual(result.action, "execute")
+        self.assertIn(ANNOUNCE_EXECUTE, calls)
+
+    def test_announces_before_harness(self) -> None:
+        harness = FakeHarness("harness 完成")
+        router = make_router(
+            FakeDecision("execute_with_harness"), harness=harness
+        )
+        calls: list[str] = []
+        result = router.route(
+            "跨模块重构整个项目",
+            announce=lambda text, event: calls.append(text) or True,
+        )
+        self.assertEqual(result.action, "harness")
+        self.assertIn(ANNOUNCE_HARNESS, calls)
+
+    def test_announce_can_be_disabled(self) -> None:
+        execute = FakeChat([ChatResult(content="完成")])
+        router = make_router(
+            FakeDecision("execute_with_llm"),
+            execute=execute,
+            announce_enabled=False,
+        )
+        calls: list[str] = []
+        router.route(
+            "给函数加参数校验",
+            announce=lambda text, event: calls.append(text) or True,
+        )
+        self.assertEqual(calls, [])
+
+    def test_direct_reply_does_not_announce(self) -> None:
+        router = make_router(FakeDecision("direct_reply"))
+        calls: list[str] = []
+        router.route(
+            "你好",
+            announce=lambda text, event: calls.append(text) or True,
+        )
+        self.assertEqual(calls, [])
+
     def test_default_tool_step_limit_is_50(self) -> None:
         router = Router(FakeDecision("execute_with_llm"), FakeChat([]), None)
         self.assertEqual(router.max_tool_steps, 50)
@@ -382,10 +437,15 @@ class RouterTests(unittest.TestCase):
             max_tool_steps=2,
             harness_enabled=True,
         )
-        result = router.route("创建一个多模块项目")
+        announce_calls: list[str] = []
+        result = router.route(
+            "创建一个多模块项目",
+            announce=lambda text, event: announce_calls.append(text) or True,
+        )
         self.assertEqual(result.action, "harness")
         self.assertEqual(result.decision, "execute_with_harness")
         self.assertTrue(result.meta["escalated"])
+        self.assertIn(ANNOUNCE_ESCALATE, announce_calls)
         self.assertEqual(result.meta["original_decision"], "execute_with_llm")
         self.assertIn("harness 完成", result.text)
         self.assertIn("聚焦修改", harness.prompts[0])
@@ -404,6 +464,54 @@ class RouterTests(unittest.TestCase):
         )
         with self.assertRaises(ToolLoopExhausted):
             router.route("创建一个多模块项目")
+
+    def test_low_confidence_harness_falls_back_to_execute(self) -> None:
+        harness = FakeHarness("不应该调用 harness")
+        execute = FakeChat([ChatResult(content="DeepSeek 完成")])
+        router = make_router(
+            FakeDecision("execute_with_harness", confidence=0.3),
+            execute=execute,
+            harness=harness,
+            harness_enabled=True,
+        )
+        result = router.route("实现一个新功能")
+        self.assertEqual(result.action, "execute")
+        self.assertEqual(result.meta.get("harness_fallback"), "low_confidence")
+        self.assertEqual(harness.prompts, [])
+        self.assertTrue(execute.calls)
+
+    def test_explicit_harness_request_forces_harness(self) -> None:
+        harness = FakeHarness("harness 完成")
+        execute = FakeChat([ChatResult(content="不应该走 execute")])
+        router = make_router(
+            FakeDecision("execute_with_llm"),
+            execute=execute,
+            harness=harness,
+            harness_enabled=True,
+        )
+        result = router.route("用 harness 创建一个新模块")
+        self.assertEqual(result.action, "harness")
+        self.assertEqual(result.decision, "execute_with_harness")
+        self.assertTrue(result.meta.get("explicit_harness"))
+        self.assertTrue(harness.prompts)
+        self.assertEqual(execute.calls, [])
+
+    def test_explicit_harness_request_with_disabled_backend_uses_execute(self) -> None:
+        harness = FakeHarness("不应该调用 harness")
+        execute = FakeChat([ChatResult(content="DeepSeek 完成")])
+        router = make_router(
+            FakeDecision("execute_with_llm"),
+            execute=execute,
+            harness=harness,
+            harness_enabled=False,
+        )
+        result = router.route("用 harness 创建一个新模块")
+        self.assertEqual(result.action, "execute")
+        self.assertEqual(result.decision, "execute_with_harness")
+        self.assertTrue(result.meta.get("harness_disabled"))
+        self.assertTrue(result.meta.get("explicit_harness"))
+        self.assertEqual(harness.prompts, [])
+        self.assertTrue(execute.calls)
 
     def test_harness_decision_routes_to_execute_when_disabled(self) -> None:
         deepseek = FakeChat([ChatResult(content="DeepSeek 已完成。")])

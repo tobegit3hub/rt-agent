@@ -21,7 +21,7 @@ from typing import Any
 
 from .direct import direct_reply
 from .errors import AgentError, TaskCancelled, ToolLoopExhausted
-from .protocol import is_cancel_request, sanitize_speech
+from .protocol import is_cancel_request, is_harness_request, sanitize_speech
 from .rewrite import TextRewriter
 from .services import (
     HARNESS_SUMMARY_PROMPT,
@@ -35,6 +35,11 @@ from .services import (
 )
 
 ProgressFn = Callable[[str], None]
+AnnounceFn = Callable[[str, threading.Event | None], bool]
+
+ANNOUNCE_EXECUTE = "好的，我来处理，请稍等。"
+ANNOUNCE_HARNESS = "好的，这个任务比较复杂，我交给执行代理处理，请稍等。"
+ANNOUNCE_ESCALATE = "聚焦修改还没完成，我升级到执行代理继续处理，请稍等。"
 
 
 @dataclass
@@ -58,6 +63,8 @@ class RouteResult:
             parts.append("escalated=harness")
         if self.meta.get("harness_disabled"):
             parts.append("harness→execute")
+        if self.meta.get("explicit_harness"):
+            parts.append("explicit-harness")
         if self.meta.get("execute_session"):
             parts.append(f"session={self.meta['execute_session']}")
         return " ".join(parts)
@@ -116,6 +123,8 @@ class Router:
         decision_fallback: str = "execute_with_llm",
         escalate_to_harness: bool = True,
         harness_enabled: bool = False,
+        harness_min_confidence: float = 0.5,
+        announce_enabled: bool = True,
         workspace: str | None = None,
         rewriter: TextRewriter | None = None,
         rewrite_threshold: float = 0.8,
@@ -135,6 +144,8 @@ class Router:
         self.decision_fallback = decision_fallback
         self.escalate_to_harness = escalate_to_harness
         self.harness_enabled = harness_enabled
+        self.harness_min_confidence = harness_min_confidence
+        self.announce_enabled = announce_enabled
         self.rewriter = rewriter
         self.rewrite_threshold = rewrite_threshold
         self.trace = trace
@@ -146,7 +157,8 @@ class Router:
     # ---------------------------------------------------------------- public
 
     def route(self, text: str, cancel_event: threading.Event | None = None,
-              on_progress: ProgressFn | None = None, hint: str = "") -> RouteResult:
+              on_progress: ProgressFn | None = None, hint: str = "",
+              announce: AnnounceFn | None = None) -> RouteResult:
         original_text = (text or "").strip()
         if not original_text:
             raise AgentError("收到空的任务文本")
@@ -194,6 +206,35 @@ class Router:
                     self._trace("[rewrite] 低于阈值，使用原文")
             except AgentError as exc:
                 self._trace(f"[rewrite-decision] 判定失败，使用原文: {str(exc)[:200]}")
+
+        explicit_harness = is_harness_request(original_text) or is_harness_request(text)
+        if explicit_harness:
+            context_messages = self.history.messages()
+            context_text = self.history.context_text()
+            self.history.add_user(text)
+            if self.harness_enabled and self.harness is not None:
+                self._trace("[harness] 用户明确要求使用 harness")
+                self._announce(ANNOUNCE_HARNESS, announce, cancel_event)
+                result = self._run_harness(
+                    text, context_text, cancel_event, on_progress, hint
+                )
+                result.decision = "execute_with_harness"
+                result.confidence = 1.0
+                result.meta["explicit_harness"] = True
+                return result
+            self._trace("[harness] 用户要求 harness，但后端已禁用；改走 execute_with_llm")
+            self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
+            result = self._run_execute(
+                text, context_messages, context_text, cancel_event, on_progress, hint,
+                announce=announce,
+            )
+            result.decision = "execute_with_harness"
+            result.action = "execute"
+            result.confidence = 1.0
+            result.meta["harness_disabled"] = True
+            result.meta["explicit_harness"] = True
+            result.meta["routed_to"] = "execute_with_llm"
+            return result
 
         decision: Decision | None = None
         decision_error = ""
@@ -244,8 +285,10 @@ class Router:
             )
 
         if decision.choice == "execute_with_llm":
+            self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
             result = self._run_execute(
-                text, context_messages, context_text, cancel_event, on_progress, hint
+                text, context_messages, context_text, cancel_event, on_progress, hint,
+                announce=announce,
             )
             if not result.meta.get("escalated"):
                 result.decision = decision.choice
@@ -262,8 +305,10 @@ class Router:
                     on_progress,
                     "harness 后端已禁用，改用 execute_with_llm（DeepSeek + 工具）",
                 )
+                self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
                 result = self._run_execute(
-                    text, context_messages, context_text, cancel_event, on_progress, hint
+                    text, context_messages, context_text, cancel_event, on_progress, hint,
+                    announce=announce,
                 )
                 result.decision = "execute_with_harness"
                 result.action = "execute"
@@ -273,6 +318,25 @@ class Router:
                 if decision_error:
                     result.meta["decision_error"] = decision_error
                 return result
+            if decision.confidence < self.harness_min_confidence:
+                self._progress(
+                    on_progress,
+                    "harness 置信度不足，改走 execute_with_llm",
+                )
+                self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
+                result = self._run_execute(
+                    text, context_messages, context_text, cancel_event, on_progress, hint,
+                    announce=announce,
+                )
+                result.decision = "execute_with_harness"
+                result.action = "execute"
+                result.meta["harness_fallback"] = "low_confidence"
+                result.meta["harness_confidence"] = decision.confidence
+                result.confidence = decision.confidence
+                if decision_error:
+                    result.meta["decision_error"] = decision_error
+                return result
+            self._announce(ANNOUNCE_HARNESS, announce, cancel_event)
             result = self._run_harness(text, context_text, cancel_event, on_progress, hint)
             result.decision = decision.choice
             result.confidence = decision.confidence
@@ -286,7 +350,8 @@ class Router:
 
     def _run_execute(self, text: str, context_messages: list[dict[str, str]],
                      context_text: str, cancel_event: threading.Event | None,
-                     on_progress: ProgressFn | None, hint: str = "") -> RouteResult:
+                     on_progress: ProgressFn | None, hint: str = "",
+                     announce: AnnounceFn | None = None) -> RouteResult:
         if self.execute_client is None:
             raise AgentError(
                 "execute_with_llm 需要 DeepSeek Flash：请 export DEEPSEEK_API_KEY，"
@@ -374,6 +439,7 @@ class Router:
                 on_progress,
                 "聚焦修改用完工具步数，升级到 harness 继续完成",
             )
+            self._announce(ANNOUNCE_ESCALATE, announce, cancel_event)
             note = (
                 "注意：应用先用聚焦修改（execute_with_llm）尝试过，但工具步数用完仍未完成。"
                 "请先检查当前工作区，确认是否已有部分修改，再继续完成任务并验证。"
@@ -492,6 +558,16 @@ class Router:
     def _progress(on_progress: ProgressFn | None, message: str) -> None:
         if on_progress is not None:
             on_progress(message)
+
+    def _announce(self, phrase: str, announce: AnnounceFn | None,
+                  cancel_event: threading.Event | None) -> None:
+        if not self.announce_enabled or announce is None:
+            return
+        self._trace(f"[announce] {phrase}")
+        try:
+            announce(phrase, cancel_event)
+        except Exception as exc:  # noqa: BLE001 - announcement is best effort
+            self._trace(f"[announce] 播放失败: {exc}")
 
     def _trace(self, message: str) -> None:
         if self.trace is not None:

@@ -8,6 +8,7 @@ from rt_agent.protocol import (
     first_sentence,
     harness_result,
     is_cancel_request,
+    is_harness_request,
     normalize_task,
     sanitize_speech,
 )
@@ -101,6 +102,21 @@ class CancelTests(unittest.TestCase):
         self.assertFalse(is_cancel_request("停止按钮为什么没反应"))
         self.assertFalse(is_cancel_request("取消订单后多久退款"))
         self.assertFalse(is_cancel_request("帮我写一个停止信号的处理函数"))
+
+
+class HarnessRequestTests(unittest.TestCase):
+    def test_explicit_requests(self) -> None:
+        for text in (
+            "用 harness 修一下这个 bug",
+            "使用 harness 模块创建新项目",
+            "交给执行代理处理",
+            "use the harness to refactor",
+        ):
+            self.assertTrue(is_harness_request(text), text)
+
+    def test_questions_are_not_requests(self) -> None:
+        for text in ("harness 是什么", "harness 模块怎么用", "解释一下 harness"):
+            self.assertFalse(is_harness_request(text), text)
 
 
 class SanitizeTests(unittest.TestCase):

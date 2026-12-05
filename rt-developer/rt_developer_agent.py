@@ -195,6 +195,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--speech-limit", type=int, default=600, help="播报文本最大字符数")
     parser.add_argument("--input-settle", type=float, default=1.0,
                         help="收到委派后等待用户继续说话的静默秒数，再提交完整文本")
+    parser.add_argument("--announce", action=argparse.BooleanOptionalAction, default=True,
+                        help="执行 execute_with_llm/harness 前先播放一段语音说明")
     parser.add_argument("--tools", action=argparse.BooleanOptionalAction, default=True,
                         help="execute_with_llm 启用本地工具（读写/编辑文件、命令）")
     parser.add_argument("--command-tool", action=argparse.BooleanOptionalAction, default=True,
@@ -203,8 +205,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Harness.
     parser.add_argument("--harness-enabled", action=argparse.BooleanOptionalAction,
-                        default=False,
-                        help="启用真实 dsh harness 后端；默认关闭，execute_with_harness 改走 execute_with_llm")
+                        default=True,
+                        help="启用真实 dsh harness 后端；默认开启，--no-harness-enabled 可关闭")
+    parser.add_argument("--harness-min-confidence", type=float, default=0.5,
+                        help="decision 选 harness 的最低置信度，低于则改走 execute_with_llm")
     parser.add_argument("--harness-cmd", default=DEFAULT_HARNESS,
                         help="harness 命令；默认 dsh --profile headless")
     parser.add_argument("--harness-timeout", type=float, default=600.0)
@@ -306,6 +310,8 @@ def build_router(args: argparse.Namespace, key: str, base: str,
         max_tool_steps=args.tool_steps,
         escalate_to_harness=args.escalate_to_harness,
         harness_enabled=args.harness_enabled,
+        harness_min_confidence=args.harness_min_confidence,
+        announce_enabled=args.announce,
         workspace=str(workspace),
         rewriter=rewriter,
         rewrite_threshold=args.rewrite_threshold,
@@ -333,7 +339,8 @@ def run_check(args: argparse.Namespace, key: str, key_source: str, base: str,
     else:
         print("  rewrite : disabled")
     if args.harness_enabled:
-        print(f"  harness : {args.harness_cmd}")
+        print(f"  harness : {args.harness_cmd} "
+              f"(min confidence={args.harness_min_confidence:.2f})")
     else:
         print("  harness : 已禁用 → execute_with_harness 改走 execute_with_llm")
     print(f"  tts     : {args.tts} ({args.tts_voice})")
@@ -435,7 +442,9 @@ def run_route(args: argparse.Namespace, key: str, base: str,
             )
         )
     else:
-        if result.meta.get("escalated"):
+        if result.meta.get("explicit_harness"):
+            print(f"决策: {result.decision}（用户显式要求 harness）")
+        elif result.meta.get("escalated"):
             print(
                 f"决策: {result.meta.get('original_decision')} → {result.decision}"
                 "（工具步数用完，自动升级）"

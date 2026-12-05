@@ -177,7 +177,13 @@ class TaskManager:
             self.printer.log(f"[进度] {message}", prefix="…")
 
         try:
-            result = self.router.route(task.text, task.cancel_event, on_progress, hint=task.hint)
+            result = self.router.route(
+                task.text,
+                task.cancel_event,
+                on_progress,
+                hint=task.hint,
+                announce=self.speak,
+            )
         except TaskCancelled:
             self._finish_cancelled(task)
             return

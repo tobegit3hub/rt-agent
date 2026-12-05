@@ -31,8 +31,10 @@ class SlowRouter:
         self.started = threading.Event()
         self.release = threading.Event()
         self.cancelled = threading.Event()
+        self.announce = None
 
-    def route(self, text, cancel_event=None, on_progress=None, hint=""):
+    def route(self, text, cancel_event=None, on_progress=None, hint="", announce=None):
+        self.announce = announce
         self.calls.append(text)
         self.started.set()
         if on_progress:
@@ -74,7 +76,8 @@ class DirectWaitRouter:
     def __init__(self):
         self.calls: list[str] = []
 
-    def route(self, text, cancel_event=None, on_progress=None, hint=""):
+    def route(self, text, cancel_event=None, on_progress=None, hint="", announce=None):
+        self.announce = announce
         self.calls.append(text)
         return RouteResult(
             decision="direct_reply",
@@ -111,6 +114,7 @@ class TaskManagerTests(unittest.TestCase):
     def test_result_is_sent_as_commentary(self) -> None:
         self.manager.submit(delegation("d1", "任务A"))
         self.assertTrue(self.router.started.wait(2))
+        self.assertIsNotNone(self.router.announce)
         self.router.release.set()
         self.assertTrue(wait_for(lambda: self.manager.pending_count() == 0))
         events = self.drain()
