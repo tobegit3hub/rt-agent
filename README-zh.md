@@ -13,11 +13,14 @@ Real-time agent 带来全新的交互体验：随时语音输入、随时打断�
 
 一段 30 秒的录屏，展示 rt-agent 通过语音从零完成一个网站页面：
 
-<video src="videos/rt_agent_develop_website_30s.mov" controls width="720"></video>
+![rt-agent 演示：用语音搭建 Token Plan 页面](videos/rt_agent_develop_website_30s.gif)
 
-直接打开：[`videos/rt_agent_develop_website_30s.mov`](videos/rt_agent_develop_website_30s.mov)
-（H.264/AAC，30 秒，3.0 MB）。注意 GitHub 的 Markdown 渲染会剥离 `<video>` 标签，
-在 GitHub 上请用上面的链接或直接打开文件播放。
+上面的 GIF 在 GitHub 上可直接内联播放，为控制体积做了降分辨率处理。
+需要原始画质请看
+[`rt_agent_develop_website_30s.mp4`](videos/rt_agent_develop_website_30s.mp4)
+（H.264/AAC，1.3 MB）或原始文件
+[`rt_agent_develop_website_30s.mov`](videos/rt_agent_develop_website_30s.mov)
+（3.0 MB）。GitHub 的 Markdown 渲染会剥离 `<video>` 标签，GIF 是 README 里唯一能直接播放的格式。
 
 ## 为什么用 rt-agent
 

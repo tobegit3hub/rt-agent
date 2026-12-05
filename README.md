@@ -16,11 +16,15 @@ minimal microphone-and-speaker demo is kept in
 
 A 30-second screen recording of rt-agent driving a website build end to end:
 
-<video src="videos/rt_agent_develop_website_30s.mov" controls width="720"></video>
+![rt-agent demo: building a Token Plan page by voice](videos/rt_agent_develop_website_30s.gif)
 
-Direct link: [`videos/rt_agent_develop_website_30s.mov`](videos/rt_agent_develop_website_30s.mov)
-(H.264/AAC, 30 s, 3.0 MB). Note that GitHub's Markdown renderer strips `<video>`
-tags, so use the link or the file directly to play it locally.
+The GIF above plays inline on GitHub; it is downscaled to keep the file small.
+For full quality, use
+[`rt_agent_develop_website_30s.mp4`](videos/rt_agent_develop_website_30s.mp4)
+(H.264/AAC, 1.3 MB) or the original
+[`rt_agent_develop_website_30s.mov`](videos/rt_agent_develop_website_30s.mov)
+(3.0 MB). GitHub strips `<video>` tags from Markdown, so the GIF is the only
+format that renders in the README itself.
 
 ## Why rt-agent
 
