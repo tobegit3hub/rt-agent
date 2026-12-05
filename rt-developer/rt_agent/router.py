@@ -22,6 +22,7 @@ from typing import Any
 from .direct import direct_reply
 from .errors import AgentError, TaskCancelled, ToolLoopExhausted
 from .protocol import is_cancel_request, sanitize_speech
+from .rewrite import TextRewriter
 from .services import (
     HARNESS_SUMMARY_PROMPT,
     ChatClient,
@@ -111,11 +112,14 @@ class Router:
         speech_limit: int = 600,
         harness_timeout: float = 600.0,
         summarize_harness: bool = True,
-        max_tool_steps: int = 8,
+        max_tool_steps: int = 50,
         decision_fallback: str = "execute_with_llm",
         escalate_to_harness: bool = True,
         harness_enabled: bool = False,
         workspace: str | None = None,
+        rewriter: TextRewriter | None = None,
+        rewrite_threshold: float = 0.8,
+        trace: Callable[[str], None] | None = None,
     ):
         self.decision_client = decision_client
         self.execute_client = execute_client
@@ -131,6 +135,9 @@ class Router:
         self.decision_fallback = decision_fallback
         self.escalate_to_harness = escalate_to_harness
         self.harness_enabled = harness_enabled
+        self.rewriter = rewriter
+        self.rewrite_threshold = rewrite_threshold
+        self.trace = trace
 
     @property
     def execute_session_id(self) -> str:
@@ -140,11 +147,53 @@ class Router:
 
     def route(self, text: str, cancel_event: threading.Event | None = None,
               on_progress: ProgressFn | None = None, hint: str = "") -> RouteResult:
-        text = (text or "").strip()
-        if not text:
+        original_text = (text or "").strip()
+        if not original_text:
             raise AgentError("收到空的任务文本")
-        if is_cancel_request(text):
+        if is_cancel_request(original_text):
             return RouteResult(decision="cancel", action="cancel", text="已停止当前任务。")
+
+        # Obvious local answers (greetings, time/date, identity) skip both the
+        # rewriter and the decision-model entirely: no large-model call at all.
+        early = direct_reply(original_text)
+        if early is not None:
+            self._trace(f"[direct] 本地直答，跳过改写和决策: {original_text}")
+            self.history.add_user(original_text)
+            self.history.add_assistant(early.text)
+            return RouteResult(
+                decision="direct_reply",
+                action="direct",
+                text=early.text,
+                detail=f"本地规则: {early.rule}",
+                confidence=1.0,
+                meta={
+                    "rule": early.rule,
+                    "local_only": True,
+                    "execute_session": self.execute_session_id,
+                },
+            )
+
+        text = original_text
+        if self.rewriter is not None:
+            try:
+                probability = self.decision_client.rewrite_probability(original_text)
+                self._trace(
+                    f"[rewrite-decision] P(需要改写)={probability:.2f}，"
+                    f"阈值={self.rewrite_threshold:.2f}"
+                )
+                if probability >= self.rewrite_threshold:
+                    try:
+                        rewritten = self.rewriter.rewrite(original_text)
+                        if rewritten.strip():
+                            text = rewritten.strip()
+                        self._trace(f"[rewrite] 原文: {original_text}")
+                        self._trace(f"[rewrite] 改写: {text}")
+                    except AgentError as exc:
+                        self._trace(f"[rewrite] 改写失败，使用原文: {str(exc)[:200]}")
+                else:
+                    self._trace("[rewrite] 低于阈值，使用原文")
+            except AgentError as exc:
+                self._trace(f"[rewrite-decision] 判定失败，使用原文: {str(exc)[:200]}")
 
         decision: Decision | None = None
         decision_error = ""
@@ -166,7 +215,9 @@ class Router:
         self.history.add_user(text)
 
         if decision.choice == "direct_reply":
-            local = direct_reply(text)
+            # Prefer the user's original wording for local rules, because the
+            # rewriter may turn "现在几点" into a different phrasing.
+            local = direct_reply(original_text) or direct_reply(text)
             if local is not None:
                 self.history.add_assistant(local.text)
                 return RouteResult(
@@ -177,15 +228,20 @@ class Router:
                     confidence=decision.confidence,
                     meta={"rule": local.rule, "execute_session": self.execute_session_id},
                 )
-            # No local template: speaking "好的。" to a real question would be
-            # worse than spending one DeepSeek call.
-            self._progress(on_progress, "本地直答没有匹配规则，改走 execute_with_llm")
-            result = self._run_execute(
-                text, context_messages, context_text, cancel_event, on_progress, hint
+            # No local template and no LLM call: let the foreground's original
+            # voice output answer the turn.  TaskManager will not send a
+            # commentary or speak TTS for this result.
+            return RouteResult(
+                decision=decision.choice,
+                action="direct",
+                text="",
+                detail="无本地直答规则；等待前台原始语音输出",
+                confidence=decision.confidence,
+                meta={
+                    "direct_wait": True,
+                    "execute_session": self.execute_session_id,
+                },
             )
-            result.decision = decision.choice
-            result.meta["direct_fallback"] = True
-            return result
 
         if decision.choice == "execute_with_llm":
             result = self._run_execute(
@@ -436,6 +492,12 @@ class Router:
     def _progress(on_progress: ProgressFn | None, message: str) -> None:
         if on_progress is not None:
             on_progress(message)
+
+    def _trace(self, message: str) -> None:
+        if self.trace is not None:
+            self.trace(message)
+        else:
+            print(message, flush=True)
 
     @staticmethod
     def _check_cancel(cancel_event: threading.Event | None) -> None:

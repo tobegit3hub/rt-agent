@@ -70,6 +70,23 @@ def wait_for(predicate, timeout=3.0):
     return False
 
 
+class DirectWaitRouter:
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def route(self, text, cancel_event=None, on_progress=None, hint=""):
+        self.calls.append(text)
+        return RouteResult(
+            decision="direct_reply",
+            action="direct",
+            text="",
+            meta={"direct_wait": True},
+        )
+
+    def cancel_active(self):
+        pass
+
+
 class TaskManagerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.router = SlowRouter()
@@ -205,6 +222,25 @@ class TaskManagerTests(unittest.TestCase):
         )
         self.assertTrue(wait_for(lambda: bool(self.speak_calls)))
         self.assertTrue(any("已停止" in text for text in self.speak_calls))
+
+    def test_direct_wait_skips_commentary_and_speech(self) -> None:
+        outbox = Outbox()
+        speak_calls: list[str] = []
+        manager = TaskManager(
+            DirectWaitRouter(),
+            outbox,
+            QuietPrinter(),
+            speak=lambda text, event: speak_calls.append(text) or True,
+        )
+        manager.submit(delegation("d1", "你好"))
+        self.assertTrue(wait_for(lambda: manager.pending_count() == 0))
+        events = outbox.drain()
+        self.assertTrue(any(e["type"] == "internal.direct_wait" for e in events))
+        self.assertFalse(
+            [e for e in events if e["type"] == "session.commentary.append"]
+        )
+        self.assertEqual(speak_calls, [])
+        manager.shutdown()
 
     def test_progress_becomes_thinking_event(self) -> None:
         self.manager.submit(delegation("d1", "任务A"))

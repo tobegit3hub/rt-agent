@@ -196,6 +196,16 @@ class TaskManager:
             delegation_id = task.latest_delegation_id
             task.result_text = result.text
             synthetic = task.synthetic
+
+        if result.meta.get("direct_wait"):
+            # direct_reply with no local rule: do not call an LLM and do not
+            # synthesize speech.  Let the foreground's original audio continue.
+            self.outbox.event("internal.direct_wait")
+            self._print_result(result)
+            self.printer.log("等待前台原始语音输出", prefix="◌")
+            self._finish(task, None)
+            return
+
         if not synthetic:
             self.outbox.commentary(delegation_id, result.text)
         self._print_result(result)
@@ -248,7 +258,8 @@ class TaskManager:
 
     def _print_result(self, result: RouteResult) -> None:
         self.printer.log(f"路由：{result.describe()}", prefix="→")
-        self.printer.log(f"播报：{result.text}", prefix="🔊")
+        if result.text:
+            self.printer.log(f"播报：{result.text}", prefix="🔊")
         if result.action in ("harness", "execute") or result.meta.get("tool_steps"):
             detail = (result.detail or "").strip()
             if detail and detail != result.text:

@@ -38,6 +38,16 @@ class DirectReplyTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.text, "现在是 13:49。")
 
+    def test_time_with_particle(self) -> None:
+        result = self.reply("现在几点了？")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.rule, "time")
+
+    def test_polite_time_prefix(self) -> None:
+        result = self.reply("请问现在几点")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.rule, "time")
+
     def test_date(self) -> None:
         result = self.reply("今天星期几", now=datetime(2026, 12, 5, 9, 0, tzinfo=UTC))
         self.assertIsNotNone(result)

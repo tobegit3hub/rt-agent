@@ -40,6 +40,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -59,7 +60,18 @@ from rt_agent.audio import (
 )
 from rt_agent.errors import AgentError
 from rt_agent.hotkey import Hotkey
-from rt_agent.protocol import Delegation, extract_delegation, normalize_task
+from rt_agent.protocol import (
+    Delegation,
+    extract_delegation,
+    is_cancel_request,
+    normalize_task,
+)
+from rt_agent.rewrite import (
+    DEFAULT_REWRITE_MAX_TOKENS,
+    DEFAULT_REWRITE_MODEL,
+    DEFAULT_REWRITE_TEMPERATURE,
+    TextRewriter,
+)
 from rt_agent.router import History, Router
 from rt_agent.services import (
     DEFAULT_DECISION_MODEL,
@@ -91,13 +103,14 @@ LIVE_SERVICE_MODEL = "qwen-audio-3.1-live"
 FRONT_MODEL = "qwen-audio-4.0-realtime-preview"
 
 DEFAULT_INSTRUCTIONS = (
-    "你是 RT 实时语音助手的前台路由器。你的职责是听用户说话，并把每个用户请求交给应用处理。\n"
+    "你是 RT 实时语音助手的前台。你的职责是听用户说话：简单闲聊可以直接回答，"
+    "需要后端处理的请求交给应用。\n"
     "规则：\n"
-    "1. 所有用户输入都必须委派给应用，包括问候、感谢、自我介绍、闲聊、时间日期、"
-    "问答、查询、翻译、写作和操作任务。\n"
-    "2. 不要自己回答任何问题；委派前最多说一句“好的”或“收到”。\n"
-    "3. 收到应用结果后不用你播报，应用会自己播报。\n"
-    "4. 收到应用结果后，这一轮就结束了；不要再次委派同一个任务。\n"
+    "1. 简单问候、寒暄、感谢、自我介绍等闲聊，可以直接简短回答，不要委派。\n"
+    "2. 时间日期、查询、分析、翻译、写作、执行操作、读写文件、改代码等请求，"
+    "必须委派给应用处理，不要自己回答。\n"
+    "3. 委派前用一句话说明你在处理；委派后保持安静，等待应用结果。\n"
+    "4. 收到应用结果后不用你播报，应用会自己播报；这一轮结束后不要重复委派同一任务。\n"
     "5. 用户说“取消”或“停止”时，也要委派给应用。"
 )
 
@@ -159,7 +172,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--deepseek-base-url",
                         default=os.environ.get("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE))
     parser.add_argument("--deepseek-timeout", type=float, default=120.0)
-    parser.add_argument("--tool-steps", type=int, default=8,
+    parser.add_argument("--tool-steps", type=int, default=50,
                         help="execute_with_llm 的最大工具调用步数")
     parser.add_argument("--escalate-to-harness", action=argparse.BooleanOptionalAction,
                         default=True,
@@ -167,8 +180,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=False,
                         help="启用 DeepSeek 思考模式；默认关闭以降低语音延迟")
     parser.add_argument("--decision-timeout", type=float, default=30.0)
+    parser.add_argument("--rewrite", action=argparse.BooleanOptionalAction, default=True,
+                        help="决策前用 Qwen 改写语音输入，并打印改写前后文本")
+    parser.add_argument("--rewrite-model", default=DEFAULT_REWRITE_MODEL,
+                        help=f"改写模型，默认 {DEFAULT_REWRITE_MODEL}")
+    parser.add_argument("--rewrite-temperature", type=float,
+                        default=DEFAULT_REWRITE_TEMPERATURE)
+    parser.add_argument("--rewrite-max-tokens", type=int,
+                        default=DEFAULT_REWRITE_MAX_TOKENS)
+    parser.add_argument("--rewrite-timeout", type=float, default=30.0)
+    parser.add_argument("--rewrite-threshold", type=float, default=0.8,
+                        help="P(需要改写) 高于此阈值才调用改写模型")
     parser.add_argument("--history-turns", type=int, default=6, help="带到后端的对话轮数")
     parser.add_argument("--speech-limit", type=int, default=600, help="播报文本最大字符数")
+    parser.add_argument("--input-settle", type=float, default=1.0,
+                        help="收到委派后等待用户继续说话的静默秒数，再提交完整文本")
     parser.add_argument("--tools", action=argparse.BooleanOptionalAction, default=True,
                         help="execute_with_llm 启用本地工具（读写/编辑文件、命令）")
     parser.add_argument("--command-tool", action=argparse.BooleanOptionalAction, default=True,
@@ -225,7 +251,7 @@ def resolve_endpoints(args: argparse.Namespace) -> tuple[str, str]:
 
 
 def build_router(args: argparse.Namespace, key: str, base: str,
-                 workspace: Path) -> Router:
+                 workspace: Path, trace=None) -> Router:
     decision = DecisionClient(base, key, args.decision_model, timeout=args.decision_timeout)
     deepseek = resolve_deepseek_key(args.deepseek_key_file)
     execute_client = None
@@ -253,6 +279,21 @@ def build_router(args: argparse.Namespace, key: str, base: str,
             command_timeout=args.command_timeout,
             allow_command=args.command_tool,
         )
+    rewriter = None
+    if args.rewrite:
+        rewrite_client = ChatClient(
+            base,
+            key,
+            args.rewrite_model,
+            timeout=args.rewrite_timeout,
+            enable_thinking=False,
+            provider="qwen",
+        )
+        rewriter = TextRewriter(
+            rewrite_client,
+            temperature=args.rewrite_temperature,
+            max_tokens=args.rewrite_max_tokens,
+        )
     return Router(
         decision,
         execute_client,
@@ -266,6 +307,9 @@ def build_router(args: argparse.Namespace, key: str, base: str,
         escalate_to_harness=args.escalate_to_harness,
         harness_enabled=args.harness_enabled,
         workspace=str(workspace),
+        rewriter=rewriter,
+        rewrite_threshold=args.rewrite_threshold,
+        trace=trace,
     )
 
 
@@ -283,6 +327,11 @@ def run_check(args: argparse.Namespace, key: str, key_source: str, base: str,
     print(f"  decision: {args.decision_model}")
     print(f"  execute : {args.deepseek_model} @ {args.deepseek_base_url} "
           f"(thinking={'on' if args.enable_thinking else 'off'})")
+    if args.rewrite:
+        print(f"  rewrite : {args.rewrite_model} (thinking=off, "
+              f"threshold={args.rewrite_threshold:.2f})")
+    else:
+        print("  rewrite : disabled")
     if args.harness_enabled:
         print(f"  harness : {args.harness_cmd}")
     else:
@@ -345,8 +394,23 @@ def run_check(args: argparse.Namespace, key: str, key_source: str, base: str,
 
 def run_route(args: argparse.Namespace, key: str, base: str,
               workspace: Path) -> int:
+    trace = (
+        (lambda message: print(message, file=sys.stderr, flush=True))
+        if args.json
+        else (lambda message: print(message, flush=True))
+    )
     try:
-        router = build_router(args, key, base, workspace)
+        router = build_router(args, key, base, workspace, trace=trace)
+    except AgentError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+
+    if not args.json:
+        print(f"输入: {args.route}")
+        print(f"工作目录: {workspace}")
+        print(f"会话: {router.execute_session_id}")
+
+    try:
         result = router.route(args.route)
     except AgentError as exc:
         print(f"❌ {exc}", file=sys.stderr)
@@ -371,9 +435,6 @@ def run_route(args: argparse.Namespace, key: str, base: str,
             )
         )
     else:
-        print(f"输入: {args.route}")
-        print(f"工作目录: {workspace}")
-        print(f"会话: {router.execute_session_id}")
         if result.meta.get("escalated"):
             print(
                 f"决策: {result.meta.get('original_decision')} → {result.decision}"
@@ -384,7 +445,10 @@ def run_route(args: argparse.Namespace, key: str, base: str,
         print(f"动作: {result.action}")
         if result.meta.get("harness_disabled"):
             print("说明: harness 后端已禁用，已改用 execute_with_llm（DeepSeek + 工具）")
-        print(f"播报: {result.text}")
+        if result.meta.get("direct_wait"):
+            print("播报: （无本地规则，等待前台原始语音输出，不调用大模型）")
+        else:
+            print(f"播报: {result.text}")
         if result.detail and result.action in ("harness", "execute"):
             detail = result.detail if len(result.detail) <= 3000 else result.detail[:3000] + "\n…"
             print(f"\n详情:\n{detail}")
@@ -415,13 +479,19 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
+    outbox = Outbox()
+    printer = Printer()
     try:
-        router = build_router(args, key, base, workspace)
+        router = build_router(
+            args,
+            key,
+            base,
+            workspace,
+            trace=lambda message: printer.log(message, prefix="✎"),
+        )
     except AgentError as exc:
         print(f"❌ {exc}", file=sys.stderr)
         return 2
-    outbox = Outbox()
-    printer = Printer()
     tts = TtsPlayer(
         base_url=base,
         key=key,
@@ -447,6 +517,7 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                 if args.harness_enabled
                 else "  harness: 已禁用 → execute_with_llm"
             ),
+            f"  输入 : 停顿 {args.input_settle:.1f}s 后提交完整语音",
             "  操作 : R+T 或回车 暂停/继续 · 说“取消”停止任务 · Ctrl+C 退出",
             "  提示 : 外放时建议戴耳机；声音会回灌麦克风，可能触发误打断",
         ]
@@ -479,6 +550,8 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
         "last_fallback_text": "",
         "last_fallback_at": 0.0,
         "ai_spoke_since_user": False,
+        "pending_delegation": None,
+        "last_user_activity": 0.0,
     }
 
     def interrupt(reason: str = "检测到用户打断，停止播放") -> None:
@@ -627,6 +700,14 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
             # 1) Flush progress/results from worker threads before audio.
             try:
                 for event in outbox.drain():
+                    if event.get("type") == "internal.direct_wait":
+                        # direct_reply with no local rule: re-enable the
+                        # foreground audio and do not send an LLM/TTS result.
+                        state["muted"] = False
+                        state["user_turn"] = False
+                        state["last_output"] = time.monotonic()
+                        printer.log("直答：恢复前台原始语音输出", prefix="◌")
+                        continue
                     _send_raw(ws, event)
                     if event.get("type") == "session.commentary.append":
                         state["last_commentary"] = time.monotonic()
@@ -698,13 +779,21 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                 elif kind == "session.input_transcript.delta":
                     delta = event.get("delta") or ""
                     if delta:
-                        if now - state["asr_at"] > 1.0:
+                        if state["pending_delegation"] is not None:
+                            # A delegation is waiting for the utterance to
+                            # finish: keep accumulating across short pauses.
+                            state["asr_text"] += delta
+                            state["asr_routed"] = True
+                        elif now - state["asr_at"] > max(
+                            2.0, args.input_settle + 0.8
+                        ):
                             state["asr_text"] = delta
                             state["asr_routed"] = False
                             state["ai_spoke_since_user"] = False
                         else:
                             state["asr_text"] += delta
                         state["asr_at"] = now
+                        state["last_user_activity"] = now
                     printer.add("user", delta)
                     if state["muted"] and now - state["mute_since"] > 0.2:
                         state["user_turn"] = True
@@ -721,7 +810,6 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                         continue
                     state["last_delegation_at"] = now
                     state["asr_routed"] = True
-                    state["asr_text"] = ""
                     if (
                         state["last_fallback_at"]
                         and now - state["last_fallback_at"] < 5.0
@@ -738,8 +826,35 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                     player.finish()
                     tts.stop()
                     printer.newline()
-                    printer.log(f"委派：{delegation.text}", prefix="◇")
-                    tasks.submit(delegation)
+
+                    if is_cancel_request(delegation.text):
+                        # Cancellation should not wait for the settle window.
+                        state["pending_delegation"] = None
+                        state["asr_text"] = ""
+                        state["asr_at"] = 0.0
+                        state["last_user_activity"] = now
+                        printer.log(f"委派（立即执行）：{delegation.text}", prefix="◇")
+                        tasks.submit(delegation)
+                        continue
+
+                    # Hold the task until the user has been quiet for
+                    # --input-settle seconds.  Short pauses keep accumulating
+                    # text, so a sentence split across pauses is submitted whole.
+                    state["pending_delegation"] = delegation
+                    # Only start a fresh settle window when the delegation is
+                    # the first activity or arrives well after the last ASR
+                    # delta.  Repeated model delegations must not keep pushing
+                    # the submission back.
+                    if (
+                        state["last_user_activity"] == 0.0
+                        or now - state["last_user_activity"] > args.input_settle
+                    ):
+                        state["last_user_activity"] = now
+                    printer.log(
+                        f"收到委派（等待完整语音 {args.input_settle:.1f}s）："
+                        f"{delegation.text}",
+                        prefix="◇",
+                    )
                 elif kind == "session.input_audio.muted":
                     if args.verbose:
                         printer.log("[mic muted]", prefix="·")
@@ -778,12 +893,35 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                 elif args.verbose and kind:
                     printer.log(f"[{kind}]", prefix="·")
 
-            # 5) Fallback: if the foreground never delegated this utterance,
+            # 5) Submit a held delegation once the user has been quiet long
+            # enough.  Text from short pauses has been merged into asr_text.
+            now = time.monotonic()
+            pending = state["pending_delegation"]
+            if (
+                pending is not None
+                and now - state["last_user_activity"] >= args.input_settle
+            ):
+                full_text = state["asr_text"].strip()
+                if full_text and normalize_task(full_text) != pending.key:
+                    pending = replace(
+                        pending,
+                        text=full_text,
+                        key=normalize_task(full_text),
+                    )
+                state["pending_delegation"] = None
+                state["asr_text"] = ""
+                state["asr_at"] = 0.0
+                state["asr_routed"] = True
+                state["last_delegation_at"] = now
+                printer.log(f"提交任务：{pending.text}", prefix="◇")
+                tasks.submit(pending)
+
+            # 6) Fallback: if the foreground never delegated this utterance,
             # route the ASR transcript ourselves.  This covers short greetings
             # and any turn the front model answered silently.
-            now = time.monotonic()
             if (
-                not state["asr_routed"]
+                state["pending_delegation"] is None
+                and not state["asr_routed"]
                 and state["asr_text"].strip()
                 and now - state["asr_at"] > 1.8
                 and now - state["last_delegation_at"] > 1.8
@@ -793,6 +931,7 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                 asr_text = state["asr_text"].strip()
                 state["asr_routed"] = True
                 state["asr_text"] = ""
+                state["asr_at"] = 0.0
                 state["last_fallback_text"] = asr_text
                 state["last_fallback_at"] = now
                 state["muted"] = True
@@ -814,7 +953,7 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                     )
                 )
 
-            # 6) Detect a dead capture process / finished replay.
+            # 7) Detect a dead capture process / finished replay.
             if source_is_file:
                 if getattr(mic, "finished", False) and mic.frames.empty():
                     if state["file_done_at"] == 0.0:
@@ -827,7 +966,7 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
                 detail = "\n".join(getattr(mic, "errors", []) or []) or "ffmpeg 已退出"
                 raise RuntimeError(f"麦克风采集中断：\n{detail}")
 
-            # 7) UI / playback housekeeping.
+            # 8) UI / playback housekeeping.
             now = time.monotonic()
             printer.close_if_idle()
             if player.proc is not None and player.stdin_open and now - player.last_feed > 1.2:

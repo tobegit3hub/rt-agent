@@ -10,10 +10,13 @@
                                                  │
                           input_transcript.delta │ session.delegation.created
                                                  ▼
+                             rewrite_text（qwen3.7-flash 非思考）
+                                  打印「原文 / 改写」
+                                                 │
                                      decision-model（三选一）
                     ┌────────────────────────────┼────────────────────────────┐
                direct_reply              execute_with_llm            execute_with_harness
-               本地规则/时间              deepseek-flash 非思考         dsh（默认禁用→execute）
+          本地规则；无规则时等待前台语音   deepseek-flash 非思考         dsh（默认禁用→execute）
                                           对话 + 读写文件/改代码        仅非常复杂的多步任务
                     └────────────────────────────┼────────────────────────────┘
                                      qwen3-tts-flash / say
@@ -21,17 +24,21 @@
                          ffplay ◄──────── 24 kHz WAV / PCM ────────► 扬声器
 ```
 
+明显的本地直答（问候、时间、日期、自我介绍等）会在**改写和决策之前短路**，
+完全不调用任何大模型；其余经过改写的请求再进入决策。
+
 ## 三种决策
 
 | 决策 | 本项目的执行逻辑 | 例子 |
 | --- | --- | --- |
-| `direct_reply` | `rt_agent/direct.py` 本地规则直接给出文本（问候、感谢、自我介绍、时间日期等），不调用 LLM | “你好”“介绍一下你自己”“现在几点” |
+| `direct_reply` | `rt_agent/direct.py` 本地规则直接回答（问候、感谢、自我介绍、时间日期等），**不调用任何大模型**；本地无规则时不调用 LLM/TTS，`direct_wait` 等待前台原始语音输出 | “你好”“介绍一下你自己”“现在几点” |
 | `execute_with_llm` | 调 `deepseek-flash`，**非思考模式**，带读写文件/精确编辑/命令/测试工具；普通对话、解释、翻译、写作、分析和代码修改都走这里 | “解释一下什么是幂等”“把这句话翻译成英文”“给 add 函数加参数校验”“列出当前目录” |
 | `execute_with_harness` | **真实 dsh 后端默认禁用**，默认改走 `execute_with_llm`；加 `--harness-enabled` 才调用 `dsh --profile headless` | “从零创建多模块项目并补测试”“跨模块重构并迁移框架” |
 
 核心边界：
 
-- **direct_reply**：完全不需要模型和工具的最短回答。
+- **direct_reply**：完全不需要模型和工具的最短回答。明显的本地直答会在改写和决策前直接返回；
+  如果决策仍为 `direct_reply` 但没有本地规则，不调用大模型，直接等待前台原始语音。
 - **execute_with_llm**：所有需要大模型的普通请求——对话、解释、翻译、写作、总结、分析，
   以及读写文件、运行命令/测试、局部修改代码。DeepSeek Flash 在**同一个持久会话**中完成。
 - **execute_with_harness**：只有明确跨文件、跨模块、需要多轮规划—执行—验证—迭代的
@@ -44,8 +51,8 @@
 > `execute_with_llm`（DeepSeek + 工具），并在结果里标记 `harness_disabled`。
 > 需要恢复真实 `dsh` 时加 `--harness-enabled`。
 
-> `direct_reply` 只用于确实能本地直答的输入；如果决策为 `direct_reply` 但本地规则
-> 没命中，会回退一次 `execute_with_llm`，而不是硬说“好的”。
+> `direct_reply` 不再回退到 `execute_with_llm`。本地有规则就本地回答；本地无规则时
+> 不发 commentary、不合成 TTS，只通过 `internal.direct_wait` 恢复前台原始语音输出。
 
 ## 每个语音进程一个 DeepSeek session
 
@@ -60,21 +67,48 @@
 
 ### 1. 用 Qwen-Audio-Live 的 Client 委派拿“轮次边界”
 
-前台模型按提示词把**每个请求**委派给应用（`delegation.type = client`）。
+前台模型按提示词把需要后端处理的请求委派给应用（`delegation.type = client`）；
+简单问候/寒暄/自我介绍可以直接用前台自己的声音回答，不经过后端。
 应用从 `session.delegation.created` 拿到 `delegation_id` 和任务文本，处理完后回传。
 
 任务文本优先使用 `context.messages` 里**用户自己的 ASR 原话**，而不是前台模型的
 `summary`。例如用户说“介绍一下你自己”，前台可能把 summary 改写成“准备一段自我介绍”，
 那样会被误判成 `execute_with_llm`。`summary` 只作为后端提示（“前台理解”）传入。
 
-### 2. 唯一的执行模型：DeepSeek Flash + 持久 session
+### 2. 先判定是否需要改写，再改写
+
+用户语音转成文字后，不会无条件调用改写模型。先调一次 **decision-model** 的
+`noul` 题，得到 `P(需要改写)`；只有概率达到阈值（默认 `0.8`）才调用
+`qwen3.7-flash` 按 [`rewrite.py`](../../maas-101/aliyun/rewrite_text/rewrite.py)
+的规则改写：
+
+```text
+[rewrite-decision] P(需要改写)=0.92，阈值=0.80
+[rewrite] 原文: 那个，嗯，就是，我想问一下之前说的那个报告能不能今天下班前给我
+[rewrite] 改写: 请提供之前提到的报告，并在今天下班前交付。
+```
+
+清晰、简洁的请求不会改写：
+
+```text
+[rewrite-decision] P(需要改写)=0.00，阈值=0.80
+[rewrite] 低于阈值，使用原文
+```
+
+- 改写只做表达整理，保留人称、约束、时间、数量、交付物；不回答问题。
+- 改写失败（超时、截断、空输出）会打印警告并回退到原文，不影响后续路由。
+- 明显的本地直答（问候、时间、日期、自我介绍等）会在改写和决策前短路，完全不调大模型。
+- 用 `--no-rewrite` 可关闭；`--rewrite-threshold` 调整阈值；
+  `--rewrite-model` / `--rewrite-max-tokens` 调整改写模型。
+
+### 3. 唯一的执行模型：DeepSeek Flash + 持久 session
 
 `chat_with_llm` 已经移除，普通对话和代码修改都由 **`execute_with_llm`** 承担：
 
 - 模型：`deepseek-flash`，请求体 `thinking={"type":"disabled"}`（非思考模式）。
 - 每次语音启动创建一个 `ExecuteSession`，进程内所有 execute 调用复用同一个消息列表；
   之前的用户问题、助手回答、工具调用和工具结果都会保留，支持“继续”“再改一下”这类追问。
-- 工具循环最多 8 步（`--tool-steps` 可调），工具包括：
+- 工具循环默认允许最多 50 步（`--tool-steps` 可调），工具包括：
   - `read_file` / `list_directory`
   - `edit_file` 唯一匹配的最小替换
   - `write_file` 创建新文件或整体重写
@@ -87,7 +121,7 @@ DeepSeek 的认证读取 `DEEPSEEK_API_KEY`，也可以用 `--deepseek-key-file`
 endpoint 默认 `https://api.deepseek.com`，可用 `--deepseek-base-url` 或
 `DEEPSEEK_BASE_URL` 覆盖。
 
-### 3. 路由结果用独立 TTS 播报
+### 4. 路由结果用独立 TTS 播报
 
 实测中，Client 模式的 `session.commentary.append` 在**长时间任务**结束后不一定能让
 前台模型重新开口（前台轮次已经结束）。为了保证 harness 跑几分钟后结果仍能播出来，
@@ -99,9 +133,11 @@ endpoint 默认 `https://api.deepseek.com`，可用 `--deepseek-base-url` 或
 
 `--tts off` 会退回“让前台模型播报 commentary”的旧行为；短任务通常可以，长任务可能没有声音。
 
-### 4. 持续收音与语音打断
+### 5. 持续收音与语音打断
 
 - 麦克风一直以 20 ms 帧上行；`turn_detection.type = duplex`，前台边说边听。
+- 收到委派后不会立刻提交：等待 `--input-settle`（默认 1.0s）静默；短停顿继续累积
+  ASR 文本，直到用户完整说完。命令行会打印“收到委派（等待完整语音）”和“提交任务”。
 - 本地 RMS 检测：前台或 TTS 正在出声时，连续约 80 ms 的用户语音会触发打断，
   立即杀掉播放进程，并丢弃旧回复的后续音频/字幕。
 - 打断后，等用户新一轮说话、且没有待执行任务/TTS 播放时，才重新允许前台音频。
@@ -112,14 +148,14 @@ endpoint 默认 `https://api.deepseek.com`，可用 `--deepseek-base-url` 或
 > 外放时 Mac 麦克风会拾取扬声器声音，可能误触发打断或让模型自问自答。
 > 建议戴耳机；没有耳机时用 `R+T` 暂停，或加 `--no-barge-in`。
 
-### 5. 前台没委派时的 ASR 兜底
+### 6. 前台没委派时的 ASR 兜底
 
 前台模型偶尔会直接回答短问候，或干脆不委派。主循环会累计
 `input_transcript.delta`；如果 1.8 秒内既没有委派、前台也没有输出字幕，就把这段
 ASR 文本当成一轮任务，走同一套决策路由（`synthetic` 任务，不回传 `commentary`）。
 这样“你好”这类短输入也不会没有响应。
 
-### 6. 重复委派合并与幂等
+### 7. 重复委派合并与幂等
 
 前台模型经常对同一轮发出 2~3 个 `delegation.created`。`TaskManager` 按规范化文本
 合并到同一个任务，只执行一次；任务完成后 6 秒内再次收到同一任务，直接重放结果，
@@ -234,11 +270,17 @@ python3 rt_developer_agent.py "$WORKSPACE" --replay /tmp/q.pcm --no-playback --t
 | `--no-playback` | 只打印，不播放任何声音 |
 | `--no-hotkey` | 不注册全局 R+T，仅保留终端回车 |
 | `--decision-model decision-model` | 决策模型名 |
+| `--rewrite / --no-rewrite` | 决策前是否用 Qwen 改写语音文本，默认开 |
+| `--rewrite-model qwen3.7-flash` | 改写模型 |
+| `--rewrite-temperature 0.2` | 改写温度 |
+| `--rewrite-max-tokens 256` | 改写输出上限；截断会回退原文 |
+| `--rewrite-timeout 30` | 改写请求超时秒数 |
+| `--rewrite-threshold 0.8` | `P(需要改写)` 达到此阈值才调用改写模型 |
 | `--deepseek-model deepseek-flash` | `execute_with_llm` 使用的 DeepSeek 模型 |
 | `--deepseek-key-file PATH` | DeepSeek API Key 文件；默认读 `DEEPSEEK_API_KEY` |
 | `--deepseek-base-url URL` | DeepSeek endpoint，默认 `https://api.deepseek.com` |
 | `--deepseek-timeout 120` | DeepSeek 请求超时秒数 |
-| `--tool-steps 8` | `execute_with_llm` 的最大工具调用步数 |
+| `--tool-steps 50` | `execute_with_llm` 的最大工具调用步数 |
 | `--escalate-to-harness / --no-escalate-to-harness` | 聚焦修改用完工具步数后是否自动升级到 harness，默认开（仅 `--harness-enabled` 时生效） |
 | `--enable-thinking / --no-enable-thinking` | 是否启用 DeepSeek 思考；默认关闭 |
 | `--harness-enabled / --no-harness-enabled` | 是否启用真实 dsh harness；默认关闭，改走 execute_with_llm |
@@ -249,6 +291,7 @@ python3 rt_developer_agent.py "$WORKSPACE" --replay /tmp/q.pcm --no-playback --t
 | `--command-tool / --no-command-tool` | 是否允许 DeepSeek 调 `run_command` |
 | `--history-turns 6` | 带给后端的对话轮数 |
 | `--speech-limit 600` | 播报文本最大字符数（Qwen TTS 上限 600） |
+| `--input-settle 1.0` | 收到委派后等待用户继续说话的静默秒数，然后提交完整文本 |
 | `--workspace-id llm-xxx` | 改走业务空间专属域名（默认共享入口） |
 | `--region cn-beijing` | 业务空间地域 |
 | `--url wss://...` | 完全覆盖 live WebSocket 地址（不含 `?model=`） |
@@ -272,12 +315,13 @@ rt-developer/
 │   ├── errors.py
 │   ├── hotkey.py            # 全局 R+T
 │   ├── protocol.py          # delegation 解析、取消词、Markdown 清洗、harness NDJSON
+│   ├── rewrite.py           # 语音文本改写（qwen3.7-flash 非思考）
 │   ├── router.py            # 决策 → 执行 → 播报文本；会话历史
 │   ├── services.py          # SystemOne 决策、DeepSeek execute/session、harness、本地工具
 │   ├── tasks.py             # 任务线程池、进度/结果 outbox、去重、取消
 │   ├── tts.py               # qwen3-tts-flash / say 播报与打断
 │   └── ui.py                # 终端输出
-└── tests/                   # 80 个标准库单元测试
+└── tests/                   # 99 个标准库单元测试
 ```
 
 ## 测试
@@ -290,7 +334,8 @@ python3 -m unittest discover -s tests -v
 覆盖：本地直答规则、delegation 解析与去重 key、取消词、Markdown/代码块清洗、
 harness NDJSON、Router 三种路由与工具循环/session 复用/升级、`TaskManager` 合并/幂等/取消/synthetic
 任务、本地工具（含 write_file/edit_file）、TTS endpoint 与禁用/打断、
-DeepSeek `thinking={"type":"disabled"}`、同一进程内 execute session 复用。
+DeepSeek `thinking={"type":"disabled"}`、改写阈值判定、rewrite 输出清洗、`direct_wait`、
+同一进程内 execute session 复用。
 
 ## 排查
 
@@ -321,6 +366,6 @@ DeepSeek `thinking={"type":"disabled"}`、同一进程内 execute session 复用
 - `execute_with_llm` 会直接读写当前目录/指定路径的文件，`dsh` 也会执行真实操作；
   语音指令会直接触发文件和命令操作，注意使用范围，重要仓库先备份或先用 `/tmp` 验证。
 - Qwen TTS、DeepSeek 与 harness 都会产生额外费用/延迟；长任务播报会等 TTS 合成和播放完成。
-- `execute_with_llm` 是为“局部、聚焦”的修改设计的；如果 8 步工具调用内没做完，
-  真实 harness 启用时会自动升级；默认 harness 禁用，所以大任务可能直接报“工具调用超过 8 步”。
-  可以加大 `--tool-steps`，或加 `--harness-enabled` 使用真实 dsh。
+- `execute_with_llm` 是为“局部、聚焦”的修改设计的；默认最多允许 50 步工具调用，
+  超过后才会报“工具调用超过 50 步”。仍然不够时可以加大 `--tool-steps`，
+  或加 `--harness-enabled` 使用真实 dsh。

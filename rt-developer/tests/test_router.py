@@ -8,10 +8,15 @@ from rt_agent.services import ChatResult, Decision, HarnessResult
 
 
 class FakeDecision:
-    def __init__(self, choice: str, confidence: float = 0.9, error: str | None = None):
+    def __init__(self, choice: str, confidence: float = 0.9,
+                 error: str | None = None, rewrite_p: float = 0.95):
         self.choice = choice
         self.confidence = confidence
         self.error = error
+        self.rewrite_p = rewrite_p
+
+    def rewrite_probability(self, text: str) -> float:
+        return self.rewrite_p
 
     def decide(self, text: str) -> Decision:
         if self.error:
@@ -34,6 +39,16 @@ class FakeChat:
         if not self.responses:
             return ChatResult(content="默认回答")
         return self.responses.pop(0)
+
+
+class FakeRewriter:
+    def __init__(self, rewritten: str):
+        self.rewritten = rewritten
+        self.inputs: list[str] = []
+
+    def rewrite(self, text: str) -> str:
+        self.inputs.append(text)
+        return self.rewritten
 
 
 class FakeHarness:
@@ -88,7 +103,8 @@ class FakeTools:
 
 
 def make_router(decision, execute=None, harness=None, tools=None,
-                history=None, summarize=True, harness_enabled=True) -> Router:
+                history=None, summarize=True, harness_enabled=True,
+                rewriter=None, trace=lambda _msg: None) -> Router:
     return Router(
         decision,
         execute or FakeChat([]),
@@ -97,6 +113,8 @@ def make_router(decision, execute=None, harness=None, tools=None,
         history=history,
         summarize_harness=summarize,
         harness_enabled=harness_enabled,
+        rewriter=rewriter,
+        trace=trace,
     )
 
 
@@ -108,14 +126,92 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(result.action, "direct")
         self.assertTrue(result.text)
 
-    def test_direct_miss_falls_back_to_execute(self) -> None:
-        execute = FakeChat([ChatResult(content="幂等是重复执行结果一致。")])
+    def test_direct_miss_waits_for_original_voice(self) -> None:
+        execute = FakeChat([ChatResult(content="不应该调用大模型。")])
         router = make_router(FakeDecision("direct_reply"), execute=execute)
         result = router.route("解释一下幂等")
         self.assertEqual(result.decision, "direct_reply")
-        self.assertEqual(result.action, "execute")
-        self.assertTrue(result.meta.get("direct_fallback"))
-        self.assertEqual(len(execute.calls), 1)
+        self.assertEqual(result.action, "direct")
+        self.assertEqual(result.text, "")
+        self.assertTrue(result.meta.get("direct_wait"))
+        self.assertEqual(execute.calls, [])
+
+    def test_early_direct_skips_rewrite_and_decision(self) -> None:
+        class ExplodingDecision:
+            def decide(self, text):
+                raise AssertionError("decision model must not be called")
+
+        rewriter = FakeRewriter("不应该调用改写")
+        router = Router(
+            ExplodingDecision(),
+            FakeChat([]),
+            None,
+            rewriter=rewriter,
+            trace=lambda _msg: None,
+        )
+        result = router.route("现在几点")
+        self.assertEqual(result.decision, "direct_reply")
+        self.assertEqual(result.action, "direct")
+        self.assertEqual(result.meta.get("rule"), "time")
+        self.assertTrue(result.meta.get("local_only"))
+        self.assertEqual(rewriter.inputs, [])
+
+    def test_rewrite_is_skipped_below_threshold(self) -> None:
+        rewriter = FakeRewriter("不应该调用改写")
+        trace: list[str] = []
+        execute = FakeChat([ChatResult(content="幂等是……")])
+        router = make_router(
+            FakeDecision("execute_with_llm", rewrite_p=0.1),
+            execute=execute,
+            rewriter=rewriter,
+            trace=trace.append,
+        )
+        result = router.route("那个，解释一下幂等")
+        self.assertEqual(result.text, "幂等是……")
+        self.assertEqual(rewriter.inputs, [])
+        self.assertTrue(any("低于阈值" in message for message in trace))
+
+    def test_rewrite_decision_failure_uses_original(self) -> None:
+        class FailingRewriteDecision(FakeDecision):
+            def rewrite_probability(self, text: str) -> float:
+                raise AgentError("rewrite decision down")
+
+        rewriter = FakeRewriter("不应改写")
+        trace: list[str] = []
+        router = make_router(
+            FailingRewriteDecision("execute_with_llm"),
+            execute=FakeChat([ChatResult(content="原文回答")]),
+            rewriter=rewriter,
+            trace=trace.append,
+        )
+        result = router.route("那个，解释一下幂等")
+        self.assertEqual(result.text, "原文回答")
+        self.assertEqual(rewriter.inputs, [])
+        self.assertTrue(any("判定失败" in message for message in trace))
+
+    def test_rewrite_is_used_for_decision_and_traced(self) -> None:
+        rewriter = FakeRewriter("请解释幂等。")
+        trace: list[str] = []
+        router = make_router(
+            FakeDecision("execute_with_llm"),
+            execute=FakeChat([ChatResult(content="幂等是……")]),
+            rewriter=rewriter,
+            trace=trace.append,
+        )
+        result = router.route("那个，解释一下幂等")
+        self.assertEqual(rewriter.inputs, ["那个，解释一下幂等"])
+        self.assertIn("[rewrite] 原文: 那个，解释一下幂等", trace)
+        self.assertIn("[rewrite] 改写: 请解释幂等。", trace)
+        self.assertEqual(result.text, "幂等是……")
+
+    def test_direct_rules_use_original_wording(self) -> None:
+        rewriter = FakeRewriter("请问现在具体是几点钟？")
+        router = make_router(
+            FakeDecision("direct_reply"), rewriter=rewriter, trace=lambda _msg: None
+        )
+        result = router.route("现在几点")
+        self.assertEqual(result.action, "direct")
+        self.assertEqual(result.meta.get("rule"), "time")
 
     def test_conversation_routes_to_execute(self) -> None:
         execute = FakeChat([ChatResult(content="幂等是重复执行结果一致。")])
@@ -233,6 +329,10 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(result.decision, "execute_with_llm")
         self.assertEqual(result.action, "execute")
         self.assertIn("decision_error", result.meta)
+
+    def test_default_tool_step_limit_is_50(self) -> None:
+        router = Router(FakeDecision("execute_with_llm"), FakeChat([]), None)
+        self.assertEqual(router.max_tool_steps, 50)
 
     def test_workspace_is_in_execute_session_prompt(self) -> None:
         router = Router(

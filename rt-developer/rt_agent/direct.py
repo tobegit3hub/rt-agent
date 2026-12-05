@@ -9,6 +9,7 @@ a canned non-answer.
 from __future__ import annotations
 
 import random
+import re
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -82,6 +83,20 @@ COMPLIMENT_REPLIES = ("谢谢。", "谢谢夸奖。")
 TIME_WORDS = ("现在几点", "几点了", "现在时间", "当前时间", "什么时间", "现在是什么时候")
 DATE_WORDS = ("今天几号", "今天日期", "今天是几号", "今天星期几", "今天周几", "今天是什么日子")
 
+POLITE_PREFIX_RE = re.compile(r"^(?:请问|请|麻烦|帮我|帮忙|能不能|可以)+")
+TIME_RE = re.compile(
+    r"^(?:请问|现在|当前|今天)?(?:是)?(?:几点|几点钟|几点了|什么时间|什么时候|时间)"
+    r"(?:了|啊|呢|呀)?$"
+)
+DATE_RE = re.compile(
+    r"^(?:请问|今天|今天是?)?(?:几号|几月几号|日期|星期几|周几|礼拜几|什么日子|什么日期)"
+    r"(?:了|啊|呢|呀)?$"
+)
+
+
+def _strip_polite_prefix(text: str) -> str:
+    return POLITE_PREFIX_RE.sub("", text, count=1)
+
 
 @dataclass(frozen=True)
 class DirectReply:
@@ -95,16 +110,16 @@ def _match(normalized: str, phrases) -> bool:
 
 def direct_reply(text: str, now: datetime | None = None, rng: random.Random | None = None) -> DirectReply | None:
     """Return a short local reply, or ``None`` when no rule applies."""
-    normalized = normalize_task(text)
+    normalized = _strip_polite_prefix(normalize_task(text))
     if not normalized:
         return None
     rng = rng or random
 
-    if _match(normalized, TIME_WORDS):
+    if TIME_RE.match(normalized) or _match(normalized, TIME_WORDS):
         current = (now or datetime.now().astimezone()).strftime("%H:%M")
         return DirectReply(f"现在是 {current}。", "time")
 
-    if _match(normalized, DATE_WORDS):
+    if DATE_RE.match(normalized) or _match(normalized, DATE_WORDS):
         current = now or datetime.now().astimezone()
         return DirectReply(
             f"今天是 {current.year} 年 {current.month} 月 {current.day} 日，{WEEKDAYS[current.weekday()]}。",

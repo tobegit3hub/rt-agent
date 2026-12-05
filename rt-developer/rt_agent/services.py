@@ -58,10 +58,18 @@ CRITERIA = {
     "execute_with_harness": (
         "只有非常复杂的编程任务才使用：从零创建包含多个模块、CLI 和单元测试的完整项目，"
         "或明确涉及跨文件/跨模块重构、架构或框架迁移、实现完整新功能、端到端排查，"
-        "或需要多轮规划—执行—验证—迭代且步骤相互依赖（通常工具调用会超过 8 步）。"
+        "或需要多轮规划—执行—验证—迭代且步骤相互依赖（通常工具调用会超过 50 步）。"
         "普通的单文件修改、加一个函数、改配置、修一个明确 bug、普通问答，一律不要选此项。"
     ),
 }
+
+REWRITE_INSTRUCTIONS = (
+    "判断用户语音转写文本是否需要先改写成更清晰、意图明确的 prompt，再交给下游模型。"
+    "需要改写：口语化严重、语气词/重复多、指代不清、结构混乱、信息顺序跳跃，"
+    "直接交给下游模型容易误解或漏掉约束。"
+    "不需要改写：已经清晰、简洁、意图明确，或只是简单问答/短指令。"
+    "宁可少改写，不要过度改写；只有明显需要整理时才判断为需要。"
+)
 
 INSTRUCTIONS = (
     "你是 Agent 的任务路由器。阅读用户输入，在三个选项中选择最匹配的一个。"
@@ -69,7 +77,7 @@ INSTRUCTIONS = (
     "其余需要大模型的请求（对话、解释、翻译、写作、总结、分析、读写文件、"
     "运行命令/测试、局部修改代码）都选 execute_with_llm；"
     "只有从零搭建多文件/多模块项目、创建 CLI 和测试，或明确复杂、跨文件、"
-    "需要多轮规划和反复验证、预计工具调用会超过 8 步的编程任务，才选 execute_with_harness。"
+    "需要多轮规划和反复验证、预计工具调用会超过 50 步的编程任务，才选 execute_with_harness。"
     "优先选择更轻的路径，不要因为输入长、措辞复杂或听起来重要就升级到 harness。"
 )
 
@@ -222,6 +230,19 @@ def build_decision_payload(model: str, text: str) -> dict:
     }
 
 
+def build_rewrite_decision_payload(model: str, text: str) -> dict:
+    return {
+        "model": model,
+        "state": text,
+        "questions": {
+            "rewrite": {
+                "type": "noul",
+                "instructions": REWRITE_INSTRUCTIONS,
+            }
+        },
+    }
+
+
 # --------------------------------------------------------------------- decision
 
 
@@ -281,6 +302,22 @@ class DecisionClient:
         )
         return parse_decision(data)
 
+    def rewrite_probability(self, text: str) -> float:
+        """P(rewrite) for the pre-rewrite decision; only high values rewrite."""
+        data = http_json(
+            decision_endpoint(self.base_url),
+            {"Authorization": f"Bearer {self.key}", "Accept": "application/json"},
+            build_rewrite_decision_payload(self.model, text),
+            timeout=self.timeout,
+        )
+        answer = (data.get("answers") or {}).get("rewrite")
+        if not isinstance(answer, dict) or answer.get("type") != "noul":
+            raise AgentError(f"rewrite 决策响应缺少 noul 答案: {answer!r}")
+        probability = answer.get("noul")
+        if not isinstance(probability, (int, float)) or not 0 <= probability <= 1:
+            raise AgentError(f"rewrite 决策概率非法: {probability!r}")
+        return float(probability)
+
 
 # --------------------------------------------------------------------- chat
 
@@ -292,6 +329,7 @@ class ChatResult:
     served_model: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     raw_message: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str | None = None
 
 
 class ExecuteSession:
@@ -389,6 +427,7 @@ class ChatClient:
             served_model=str(data.get("model", self.model)),
             usage=data.get("usage") or {},
             raw_message=message,
+            finish_reason=choice.get("finish_reason"),
         )
 
 
