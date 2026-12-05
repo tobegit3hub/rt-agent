@@ -282,6 +282,18 @@ class RouterTests(unittest.TestCase):
         self.assertTrue(result.meta["summarized"])
         self.assertEqual(len(execute.calls), 1)
 
+    def test_short_harness_result_skips_summary(self) -> None:
+        harness = FakeHarness("已完成，测试全部通过。")
+        execute = FakeChat([])
+        router = make_router(
+            FakeDecision("execute_with_harness"), execute=execute, harness=harness
+        )
+        result = router.route("修一下这个 bug")
+        self.assertEqual(result.action, "harness")
+        self.assertIn("测试全部通过", result.text)
+        self.assertFalse(result.meta["summarized"])
+        self.assertEqual(execute.calls, [])
+
     def test_harness_summary_failure_falls_back(self) -> None:
         class FailingChat(FakeChat):
             def complete(self, *args, **kwargs):

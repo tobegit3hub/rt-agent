@@ -37,9 +37,9 @@ from .services import (
 ProgressFn = Callable[[str], None]
 AnnounceFn = Callable[[str, threading.Event | None], bool]
 
-ANNOUNCE_EXECUTE = "好的，我来处理，请稍等。"
-ANNOUNCE_HARNESS = "好的，这个任务比较复杂，我交给执行代理处理，请稍等。"
-ANNOUNCE_ESCALATE = "聚焦修改还没完成，我升级到执行代理继续处理，请稍等。"
+ANNOUNCE_EXECUTE = "好的，我来处理。"
+ANNOUNCE_HARNESS = "好的，交给执行代理处理。"
+ANNOUNCE_ESCALATE = "升级到执行代理继续处理。"
 
 
 @dataclass
@@ -506,15 +506,16 @@ class Router:
                 f"执行代理没有返回内容（退出码 {result.returncode}）"
             )
 
-        speech_source = result.text
+        # Speak short harness output directly; only long outputs need the
+        # extra summarization call.  This keeps completion latency low.
+        speech = sanitize_speech(result.text, self.speech_limit)
         summarized = False
-        if self.summarize_harness and len(speech_source) > 160:
+        if self.summarize_harness and len(speech) > min(300, self.speech_limit):
             summary = self._summarize(result.text, cancel_event)
             if summary:
-                speech_source = summary
+                speech = sanitize_speech(summary, self.speech_limit)
                 summarized = True
 
-        speech = sanitize_speech(speech_source, self.speech_limit)
         if not speech:
             speech = "任务已经执行完成，详细结果已输出到终端。"
         self.history.add_assistant(speech)

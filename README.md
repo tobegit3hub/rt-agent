@@ -26,8 +26,8 @@ minimal microphone-and-speaker demo is kept in
 - **Selective rewriting** — a fast decision model estimates whether the speech
   transcript needs cleanup; only high-confidence cases call the rewrite model.
 - **Spoken results and notices** — execution starts with a short voice notice;
-  progress is streamed, long harness results are summarized, and answers play
-  through TTS without blocking the mic.
+  completion speech is queued immediately (short harness results skip the extra
+  summary), and answers play through TTS without blocking the mic.
 
 ## Architecture
 

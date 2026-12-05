@@ -664,13 +664,10 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str,
         player = Player(enabled=not args.no_playback)
 
         def speak_result(text: str, cancel_event: threading.Event | None) -> bool:
-            # Let the foreground finish its short acknowledgement before the
-            # routed result starts, so two voices never overlap.
-            deadline = time.monotonic() + 2.0
-            while player.speaking() and time.monotonic() < deadline:
-                if cancel_event is not None and cancel_event.is_set():
-                    return False
-                time.sleep(0.05)
+            # Routed results are muted on the foreground side.  Stop any
+            # remaining live audio immediately and start TTS without waiting,
+            # so the completion voice is produced as soon as possible.
+            player.stop()
             return tts.speak(text, cancel_event)
 
         tasks = TaskManager(

@@ -90,6 +90,20 @@ python3 rt_developer_agent.py "$WORKSPACE" \
   --replay /tmp/q.pcm --no-playback --tts off
 ```
 
+### 语音改样式 Demo
+
+一个 3 步的 Token Plan 页面演示：启动后用语音分别调整布局、颜色和字号，页面自动刷新。
+
+```bash
+python3 demo/token_plan_demo.py
+```
+
+- Step 1 优化布局：卡片等宽对齐、CTA 底部对齐、移动端换行
+- Step 2 调整颜色：蓝紫主题、浅灰背景、推荐套餐渐变高亮
+- Step 3 调整大小：标题 48px、价格 36px、按钮和间距加大
+
+细节和完整语音指令见 [`demo/README.md`](demo/README.md)。
+
 ## 关键设计
 
 | 决策 | 执行逻辑 |
@@ -102,7 +116,7 @@ python3 rt_developer_agent.py "$WORKSPACE" \
 - **Selective rewrite**：先用 decision-model 估算 `P(需要改写)`，达到 `--rewrite-threshold`（默认 0.8）才调用 `qwen3.7-flash`；命令行打印原文和改写结果，失败时回退原文。
 - **Persistent session**：每次语音启动创建一个 `ExecuteSession`，进程内所有 `execute_with_llm` 调用共享同一消息列表，保留此前的用户问题、助手回答、工具调用和工具结果。
 - **Tools & safety**：`read_file` / `list_directory` / `edit_file` / `write_file` / `run_command` / `get_current_time`，默认最多 50 步工具调用；`run_command` 和 harness 会真实执行本地操作。
-- **Reliability**：确定执行 execute/harness 后，先用 TTS 播放一句“开始处理”的语音说明，再执行任务（`--no-announce` 可关闭）；重复委派按文本合并，6 秒内重复任务直接复用结果；前台未委派且无输出时，1.8 秒后用 ASR 文本兜底；长 harness 结果会压缩成一句语音结论。
+- **Reliability**：确定执行 execute/harness 后，先用 TTS 播放一句“开始处理”的语音说明，再执行任务（`--no-announce` 可关闭）；任务完成时立即停掉前台残留音频并开始结果 TTS，短 harness 结果直接播报，长结果才压缩成一句结论；重复委派按文本合并，6 秒内重复任务直接复用结果；前台未委派且无输出时，1.8 秒后用 ASR 文本兜底。
 
 ## 配置项
 
