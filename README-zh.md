@@ -22,6 +22,10 @@ Real-time agent 带来全新的交互体验：随时语音输入、随时打断�
 [`rt_agent_develop_website_30s.mov`](videos/rt_agent_develop_website_30s.mov)
 （3.0 MB）。GitHub 的 Markdown 渲染会剥离 `<video>` 标签，GIF 是 README 里唯一能直接播放的格式。
 
+另有一段约两分钟的完整录屏，展示 rt-agent 通过语音逐轮修改 AI Infra 全站架构页面：
+[`rtagent_update_architecture.mp4`](videos/rtagent_update_architecture.mp4)
+（H.264/AAC，1080p，12.4 MB）。
+
 ## 为什么用 rt-agent
 
 - **连续、可打断的语音** —— 全双工持续收音、本地 barge-in，并支持口头「取消 / 停止」，

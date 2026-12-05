@@ -26,6 +26,11 @@ For full quality, use
 (3.0 MB). GitHub strips `<video>` tags from Markdown, so the GIF is the only
 format that renders in the README itself.
 
+A longer two-minute walkthrough — rt-agent reworking the AI Infra architecture
+page by voice, tool call by tool call — is available as
+[`rtagent_update_architecture.mp4`](videos/rtagent_update_architecture.mp4)
+(H.264/AAC, 1080p, 12.4 MB).
+
 ## Why rt-agent
 
 - **Continuous, interruptible voice** — full-duplex listening, local barge-in,

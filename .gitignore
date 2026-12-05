@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Screen-recording originals
+# .mov sources are large and can blow past GitHub's 100 MB per-file limit, so
+# publish the compressed .mp4 instead. Already-tracked clips (such as
+# rt_agent_develop_website_30s.mov) are unaffected by this rule.
+videos/*.mov
