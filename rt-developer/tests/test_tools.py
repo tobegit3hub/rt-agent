@@ -31,6 +31,34 @@ class LocalToolsTests(unittest.TestCase):
         output = self.tools.execute("read_file", {"path": "missing.txt"})
         self.assertTrue(output.startswith("ERROR:"))
 
+    def test_write_file(self) -> None:
+        output = self.tools.execute("write_file", {"path": "new.py", "content": "x = 1\n"})
+        self.assertIn("WROTE", output)
+        self.assertEqual((self.root / "new.py").read_text(encoding="utf-8"), "x = 1\n")
+
+    def test_edit_file(self) -> None:
+        output = self.tools.execute(
+            "edit_file",
+            {"path": "alpha.txt", "old_text": "hello", "new_text": "goodbye"},
+        )
+        self.assertIn("EDITED", output)
+        self.assertEqual(
+            (self.root / "alpha.txt").read_text(encoding="utf-8"), "goodbye alpha"
+        )
+
+    def test_edit_file_requires_unique_match(self) -> None:
+        (self.root / "dup.txt").write_text("a a", encoding="utf-8")
+        output = self.tools.execute(
+            "edit_file", {"path": "dup.txt", "old_text": "a", "new_text": "b"}
+        )
+        self.assertIn("出现 2 次", output)
+
+    def test_edit_file_missing_old_text(self) -> None:
+        output = self.tools.execute(
+            "edit_file", {"path": "alpha.txt", "old_text": "nope", "new_text": "x"}
+        )
+        self.assertIn("找不到", output)
+
     def test_run_command(self) -> None:
         output = self.tools.execute("run_command", {"command": "printf ok"})
         self.assertIn("exit=0", output)
@@ -52,6 +80,9 @@ class LocalToolsTests(unittest.TestCase):
     def test_schemas_include_command_toggle(self) -> None:
         names = [tool["function"]["name"] for tool in self.tools.schemas()]
         self.assertIn("list_directory", names)
+        self.assertIn("read_file", names)
+        self.assertIn("write_file", names)
+        self.assertIn("edit_file", names)
         self.assertIn("run_command", names)
         disabled = LocalTools(cwd=self.root, allow_command=False)
         names = [tool["function"]["name"] for tool in disabled.schemas()]

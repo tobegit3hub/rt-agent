@@ -29,7 +29,9 @@ class ChatClientPayloadTests(unittest.TestCase):
 
     def test_thinking_disabled_by_default(self) -> None:
         captured, result = self._capture(
-            lambda: services.ChatClient("https://example.com/compatible-mode/v1", "k")
+            lambda: services.ChatClient(
+                "https://example.com/compatible-mode/v1", "k", "qwen3.8-flash"
+            )
         )
         self.assertIs(captured["enable_thinking"], False)
         self.assertEqual(result.content, "ok")
@@ -37,16 +39,43 @@ class ChatClientPayloadTests(unittest.TestCase):
     def test_thinking_can_be_enabled(self) -> None:
         captured, _ = self._capture(
             lambda: services.ChatClient(
-                "https://example.com/compatible-mode/v1", "k", enable_thinking=True
+                "https://example.com/compatible-mode/v1",
+                "k",
+                "qwen3.8-flash",
+                enable_thinking=True,
             )
         )
         self.assertIs(captured["enable_thinking"], True)
+
+    def test_deepseek_uses_thinking_object(self) -> None:
+        captured, _ = self._capture(
+            lambda: services.ChatClient(
+                "https://api.deepseek.com", "k", "deepseek-flash", provider="deepseek"
+            )
+        )
+        self.assertEqual(captured["thinking"], {"type": "disabled"})
+        self.assertNotIn("enable_thinking", captured)
+
+    def test_deepseek_thinking_can_be_enabled(self) -> None:
+        captured, _ = self._capture(
+            lambda: services.ChatClient(
+                "https://api.deepseek.com",
+                "k",
+                "deepseek-flash",
+                provider="deepseek",
+                enable_thinking=True,
+            )
+        )
+        self.assertEqual(captured["thinking"], {"type": "enabled"})
 
     def test_tools_payload_still_has_thinking_flag(self) -> None:
         tools = [{"type": "function", "function": {"name": "demo", "parameters": {}}}]
         captured, _ = self._capture(
             lambda: services.ChatClient(
-                "https://example.com/compatible-mode/v1", "k", enable_thinking=False
+                "https://example.com/compatible-mode/v1",
+                "k",
+                "qwen3.8-flash",
+                enable_thinking=False,
             ),
             tools=tools,
         )

@@ -7,7 +7,7 @@
                                       ▼
                         decision-model routing
                   ┌───────────────┼────────────────┐
-              direct reply     Qwen chat       dsh harness
+              direct reply    DeepSeek + tools  dsh harness (optional)
                   └───────────────┼────────────────┘
                        commentary.append
                                       │
@@ -19,11 +19,11 @@ Controls:
     Ctrl+C        end the session
 
 Examples:
-    python3 voice_router.py
-    python3 voice_router.py --route "把这句话翻译成英文：今天天气不错"
-    python3 voice_router.py --route "修一下这个 bug 并补测试"
-    python3 voice_router.py --check
-    python3 voice_router.py --replay /tmp/question.pcm --no-playback
+    python3 rt_developer_agent.py /path/to/project
+    python3 rt_developer_agent.py /path/to/project --route "把这句话翻译成英文：今天天气不错"
+    python3 rt_developer_agent.py /path/to/project --route "修一下这个 bug 并补测试"
+    python3 rt_developer_agent.py /path/to/project --check
+    python3 rt_developer_agent.py /path/to/project --replay /tmp/question.pcm --no-playback
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 from urllib.parse import quote
 
 try:
@@ -61,8 +62,9 @@ from rt_agent.hotkey import Hotkey
 from rt_agent.protocol import Delegation, extract_delegation, normalize_task
 from rt_agent.router import History, Router
 from rt_agent.services import (
-    DEFAULT_CHAT_MODEL,
     DEFAULT_DECISION_MODEL,
+    DEFAULT_DEEPSEEK_BASE,
+    DEFAULT_EXECUTE_MODEL,
     DEFAULT_HARNESS,
     OFFICIAL_BASE,
     OFFICIAL_LIVE,
@@ -73,6 +75,7 @@ from rt_agent.services import (
     HarnessRunner,
     LocalTools,
     resolve_api_key,
+    resolve_deepseek_key,
 )
 from rt_agent.tasks import Outbox, TaskManager
 from rt_agent.tts import (
@@ -121,6 +124,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
+    parser.add_argument(
+        "workspace",
+        help="工作目录；所有文件读写、命令和 harness 操作都在此目录执行",
+    )
+
     # Mode.
     parser.add_argument("--check", action="store_true", help="检查依赖、凭证和决策端点后退出")
     parser.add_argument("--route", metavar="TEXT", help="不连语音，直接跑一次决策与执行")
@@ -141,27 +149,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Credentials and endpoints.
     parser.add_argument("--key-file", help="API Key 文件；默认读 ALIYUN_API_KEY 或 .apikey")
-    parser.add_argument("--base-url", help="覆盖 decision/chat 的 compatible-mode base URL")
+    parser.add_argument("--base-url", help="覆盖 decision 的 compatible-mode base URL")
 
     # Routing backends.
     parser.add_argument("--decision-model", default=DEFAULT_DECISION_MODEL)
-    parser.add_argument("--chat-model", default=DEFAULT_CHAT_MODEL)
+    parser.add_argument("--deepseek-model", default=DEFAULT_EXECUTE_MODEL,
+                        help="execute_with_llm 使用的 DeepSeek 模型")
+    parser.add_argument("--deepseek-key-file", help="DeepSeek API Key 文件；默认读 DEEPSEEK_API_KEY")
+    parser.add_argument("--deepseek-base-url",
+                        default=os.environ.get("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE))
+    parser.add_argument("--deepseek-timeout", type=float, default=120.0)
+    parser.add_argument("--tool-steps", type=int, default=8,
+                        help="execute_with_llm 的最大工具调用步数")
+    parser.add_argument("--escalate-to-harness", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="execute_with_llm 用完工具步数后自动升级到 harness")
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=False,
-                        help="启用 Qwen 思考模式；默认关闭以降低语音延迟")
+                        help="启用 DeepSeek 思考模式；默认关闭以降低语音延迟")
     parser.add_argument("--decision-timeout", type=float, default=30.0)
-    parser.add_argument("--chat-timeout", type=float, default=90.0)
     parser.add_argument("--history-turns", type=int, default=6, help="带到后端的对话轮数")
     parser.add_argument("--speech-limit", type=int, default=600, help="播报文本最大字符数")
     parser.add_argument("--tools", action=argparse.BooleanOptionalAction, default=True,
-                        help="execute_with_llm 启用本地工具（列目录/读文件/命令）")
+                        help="execute_with_llm 启用本地工具（读写/编辑文件、命令）")
     parser.add_argument("--command-tool", action=argparse.BooleanOptionalAction, default=True,
-                        help="允许大模型调用 run_command")
+                        help="允许 execute_with_llm 调用 run_command")
     parser.add_argument("--command-timeout", type=float, default=20.0)
 
     # Harness.
+    parser.add_argument("--harness-enabled", action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help="启用真实 dsh harness 后端；默认关闭，execute_with_harness 改走 execute_with_llm")
     parser.add_argument("--harness-cmd", default=DEFAULT_HARNESS,
                         help="harness 命令；默认 dsh --profile headless")
-    parser.add_argument("--harness-cwd", default="", help="harness 工作目录；默认当前目录")
     parser.add_argument("--harness-timeout", type=float, default=600.0)
     parser.add_argument("--harness-json", action=argparse.BooleanOptionalAction, default=True,
                         help="给 harness 命令追加 --json 以读取进度事件")
@@ -205,63 +224,81 @@ def resolve_endpoints(args: argparse.Namespace) -> tuple[str, str]:
     return base, live
 
 
-def build_router(args: argparse.Namespace, key: str, base: str) -> Router:
+def build_router(args: argparse.Namespace, key: str, base: str,
+                 workspace: Path) -> Router:
     decision = DecisionClient(base, key, args.decision_model, timeout=args.decision_timeout)
-    chat = ChatClient(
-        base,
-        key,
-        args.chat_model,
-        timeout=args.chat_timeout,
-        enable_thinking=args.enable_thinking,
-    )
-    harness = HarnessRunner(
-        args.harness_cmd,
-        cwd=args.harness_cwd or None,
-        timeout=args.harness_timeout,
-        json_events=args.harness_json,
-    )
+    deepseek = resolve_deepseek_key(args.deepseek_key_file)
+    execute_client = None
+    if deepseek is not None:
+        execute_client = ChatClient(
+            args.deepseek_base_url,
+            deepseek[0],
+            args.deepseek_model,
+            timeout=args.deepseek_timeout,
+            enable_thinking=args.enable_thinking,
+            provider="deepseek",
+        )
+    harness = None
+    if args.harness_enabled:
+        harness = HarnessRunner(
+            args.harness_cmd,
+            cwd=workspace,
+            timeout=args.harness_timeout,
+            json_events=args.harness_json,
+        )
     tools = None
     if args.tools:
         tools = LocalTools(
-            cwd=args.harness_cwd or None,
+            cwd=workspace,
             command_timeout=args.command_timeout,
             allow_command=args.command_tool,
         )
     return Router(
         decision,
-        chat,
+        execute_client,
         harness,
         tools,
         history=History(args.history_turns),
         speech_limit=args.speech_limit,
         harness_timeout=args.harness_timeout,
         summarize_harness=args.summarize_harness,
+        max_tool_steps=args.tool_steps,
+        escalate_to_harness=args.escalate_to_harness,
+        harness_enabled=args.harness_enabled,
+        workspace=str(workspace),
     )
 
 
 # ------------------------------------------------------------------- check
 
 
-def run_check(args: argparse.Namespace, key: str, key_source: str, base: str, live: str) -> int:
+def run_check(args: argparse.Namespace, key: str, key_source: str, base: str,
+              live: str, workspace: Path) -> int:
     ok = True
     print("RT 语音路由 Agent · 自检")
+    print(f"  workspace: {workspace}")
     print(f"  API key : {mask_key(key)} ({key_source})")
     print(f"  base    : {base}")
     print(f"  live    : {live}")
     print(f"  decision: {args.decision_model}")
-    print(f"  chat    : {args.chat_model} (thinking={'on' if args.enable_thinking else 'off'})")
-    print(f"  harness : {args.harness_cmd}")
+    print(f"  execute : {args.deepseek_model} @ {args.deepseek_base_url} "
+          f"(thinking={'on' if args.enable_thinking else 'off'})")
+    if args.harness_enabled:
+        print(f"  harness : {args.harness_cmd}")
+    else:
+        print("  harness : 已禁用 → execute_with_harness 改走 execute_with_llm")
     print(f"  tts     : {args.tts} ({args.tts_voice})")
 
     for name, available in (("ffmpeg", ffmpeg_available()), ("ffplay", ffplay_available())):
         print(f"  {name:<8}: {'✅' if available else '❌'}")
         if name == "ffmpeg" and not available:
             ok = False
-    harness_bin = args.harness_cmd.split()[0] if args.harness_cmd.split() else ""
-    harness_ok = bool(harness_bin and shutil.which(harness_bin))
-    print(f"  harness bin: {'✅' if harness_ok else '❌'} {harness_bin}")
-    if not harness_ok:
-        ok = False
+    if args.harness_enabled:
+        harness_bin = args.harness_cmd.split()[0] if args.harness_cmd.split() else ""
+        harness_ok = bool(harness_bin and shutil.which(harness_bin))
+        print(f"  harness bin: {'✅' if harness_ok else '❌'} {harness_bin}")
+        if not harness_ok:
+            ok = False
 
     try:
         decision = DecisionClient(base, key, args.decision_model).decide("你好")
@@ -270,6 +307,35 @@ def run_check(args: argparse.Namespace, key: str, key_source: str, base: str, li
         print(f"  decision ping: ❌ {str(exc)[:300]}")
         ok = False
 
+    deepseek_error = False
+    try:
+        deepseek = resolve_deepseek_key(args.deepseek_key_file)
+    except AgentError as exc:
+        print(f"  deepseek key: ❌ {exc}")
+        ok = False
+        deepseek = None
+        deepseek_error = True
+    if deepseek is None:
+        if not deepseek_error:
+            print("  deepseek key: ❌ 未配置 DEEPSEEK_API_KEY / --deepseek-key-file")
+        print("  execute_with_llm 和 execute_with_harness 将不可用")
+        ok = False
+    else:
+        print(f"  deepseek key: {mask_key(deepseek[0])} ({deepseek[1]})")
+        try:
+            ping = ChatClient(
+                args.deepseek_base_url,
+                deepseek[0],
+                args.deepseek_model,
+                timeout=args.deepseek_timeout,
+                enable_thinking=False,
+                provider="deepseek",
+            ).complete([{"role": "user", "content": "只回复两个字：可用"}])
+            print(f"  deepseek ping: ✅ {ping.content}")
+        except AgentError as exc:
+            print(f"  deepseek ping: ❌ {str(exc)[:300]}")
+            ok = False
+
     print("✅ 自检通过" if ok else "❌ 自检发现问题")
     return 0 if ok else 1
 
@@ -277,9 +343,10 @@ def run_check(args: argparse.Namespace, key: str, key_source: str, base: str, li
 # ------------------------------------------------------------------- one-shot route
 
 
-def run_route(args: argparse.Namespace, key: str, base: str) -> int:
-    router = build_router(args, key, base)
+def run_route(args: argparse.Namespace, key: str, base: str,
+              workspace: Path) -> int:
     try:
+        router = build_router(args, key, base, workspace)
         result = router.route(args.route)
     except AgentError as exc:
         print(f"❌ {exc}", file=sys.stderr)
@@ -305,10 +372,20 @@ def run_route(args: argparse.Namespace, key: str, base: str) -> int:
         )
     else:
         print(f"输入: {args.route}")
-        print(f"决策: {result.decision} ({result.confidence:.2f})")
+        print(f"工作目录: {workspace}")
+        print(f"会话: {router.execute_session_id}")
+        if result.meta.get("escalated"):
+            print(
+                f"决策: {result.meta.get('original_decision')} → {result.decision}"
+                "（工具步数用完，自动升级）"
+            )
+        else:
+            print(f"决策: {result.decision} ({result.confidence:.2f})")
         print(f"动作: {result.action}")
+        if result.meta.get("harness_disabled"):
+            print("说明: harness 后端已禁用，已改用 execute_with_llm（DeepSeek + 工具）")
         print(f"播报: {result.text}")
-        if result.detail and result.action in ("harness", "llm"):
+        if result.detail and result.action in ("harness", "execute"):
             detail = result.detail if len(result.detail) <= 3000 else result.detail[:3000] + "\n…"
             print(f"\n详情:\n{detail}")
         if not result.ok:
@@ -323,7 +400,8 @@ def build_live_instructions(args: argparse.Namespace) -> str:
     return args.instructions.strip()
 
 
-def run_live(args: argparse.Namespace, key: str, base: str, live: str) -> int:
+def run_live(args: argparse.Namespace, key: str, base: str, live: str,
+             workspace: Path) -> int:
     if not ffmpeg_available():
         print("❌ 找不到 ffmpeg，请先安装: brew install ffmpeg", file=sys.stderr)
         return 2
@@ -337,7 +415,11 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str) -> int:
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
-    router = build_router(args, key, base)
+    try:
+        router = build_router(args, key, base, workspace)
+    except AgentError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
     outbox = Outbox()
     printer = Printer()
     tts = TtsPlayer(
@@ -357,8 +439,14 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str) -> int:
     banner(
         [
             "  RT · 实时语音路由 Agent",
+            f"  工作目录: {workspace}",
             f"  前台 : {args.front_model} · voice={args.voice}",
-            f"  路由 : {args.decision_model} → 直答 / {args.chat_model} / {args.harness_cmd}",
+            f"  路由 : {args.decision_model} → 直答 / {args.deepseek_model}",
+            (
+                f"  harness: {args.harness_cmd}"
+                if args.harness_enabled
+                else "  harness: 已禁用 → execute_with_llm"
+            ),
             "  操作 : R+T 或回车 暂停/继续 · 说“取消”停止任务 · Ctrl+C 退出",
             "  提示 : 外放时建议戴耳机；声音会回灌麦克风，可能触发误打断",
         ]
@@ -531,6 +619,7 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str) -> int:
                 threading.Thread(target=enter_loop, daemon=True).start()
                 printer.log("也可在终端按回车切换录音", prefix="⌨")
 
+        printer.log(f"execute session: {router.execute_session_id}", prefix="🧵")
         printer.log(f"会话已就绪 · voice={args.voice}", prefix="✅")
         printer.log("录音中，直接说话", prefix="🎙")
 
@@ -798,6 +887,29 @@ def run_live(args: argparse.Namespace, key: str, base: str, live: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+
+    try:
+        workspace = Path(args.workspace).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        print(f"❌ 工作目录不存在或不可访问: {args.workspace} ({exc})", file=sys.stderr)
+        return 2
+    if not workspace.is_dir():
+        print(f"❌ 工作目录不是目录: {workspace}", file=sys.stderr)
+        return 2
+
+    # Resolve user-supplied relative paths against the launch directory before
+    # switching the process into the workspace.
+    for attr in ("key_file", "deepseek_key_file", "replay"):
+        value = getattr(args, attr, None)
+        if value:
+            setattr(args, attr, str(Path(value).expanduser().resolve()))
+
+    try:
+        os.chdir(workspace)
+    except OSError as exc:
+        print(f"❌ 无法进入工作目录 {workspace}: {exc}", file=sys.stderr)
+        return 2
+
     try:
         key, key_source = resolve_api_key(args.key_file)
     except AgentError as exc:
@@ -807,10 +919,10 @@ def main(argv: list[str] | None = None) -> int:
     base, live = resolve_endpoints(args)
 
     if args.check:
-        return run_check(args, key, key_source, base, live)
+        return run_check(args, key, key_source, base, live, workspace)
     if args.route is not None:
-        return run_route(args, key, base)
-    return run_live(args, key, base, live)
+        return run_route(args, key, base, workspace)
+    return run_live(args, key, base, live, workspace)
 
 
 if __name__ == "__main__":

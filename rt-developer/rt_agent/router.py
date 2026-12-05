@@ -1,9 +1,14 @@
-"""Route a delegated voice turn to a direct reply, an LLM, or the harness.
+"""Route a delegated voice turn to one of the three decision classes.
 
-The decision-model is the source of truth.  The router keeps a short spoken
-conversation history so follow-up questions work across separate backend calls,
-and it turns every failure into something the foreground model can say instead
-of leaving the user in silence.
+    direct_reply         local rules
+    execute_with_llm     DeepSeek Flash + tools; conversation and code edits
+    execute_with_harness  only genuinely complex coding work (disabled by default)
+
+The decision-model is the source of truth.  A single ``ExecuteSession`` is
+created for each voice process and reused by every ``execute_with_llm`` turn,
+so follow-up questions and later edits share the earlier conversation and tool
+results.  The real harness call is behind ``harness_enabled`` and is off by
+default.
 """
 
 from __future__ import annotations
@@ -15,16 +20,17 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .direct import direct_reply
-from .errors import AgentError, TaskCancelled
+from .errors import AgentError, TaskCancelled, ToolLoopExhausted
 from .protocol import is_cancel_request, sanitize_speech
 from .services import (
-    CHAT_SYSTEM,
     HARNESS_SUMMARY_PROMPT,
     ChatClient,
     Decision,
     DecisionClient,
+    ExecuteSession,
     HarnessRunner,
     LocalTools,
+    execute_system_prompt,
 )
 
 ProgressFn = Callable[[str], None]
@@ -47,6 +53,12 @@ class RouteResult:
             parts.append(f"confidence={self.confidence:.2f}")
         if not self.ok:
             parts.append("ok=False")
+        if self.meta.get("escalated"):
+            parts.append("escalated=harness")
+        if self.meta.get("harness_disabled"):
+            parts.append("harness→execute")
+        if self.meta.get("execute_session"):
+            parts.append(f"session={self.meta['execute_session']}")
         return " ".join(parts)
 
 
@@ -91,19 +103,24 @@ class Router:
     def __init__(
         self,
         decision_client: DecisionClient,
-        chat_client: ChatClient,
-        harness: HarnessRunner,
+        execute_client: ChatClient | None,
+        harness: HarnessRunner | None,
         tools: LocalTools | None = None,
         *,
         history: History | None = None,
         speech_limit: int = 600,
         harness_timeout: float = 600.0,
         summarize_harness: bool = True,
-        max_tool_steps: int = 4,
+        max_tool_steps: int = 8,
         decision_fallback: str = "execute_with_llm",
+        escalate_to_harness: bool = True,
+        harness_enabled: bool = False,
+        workspace: str | None = None,
     ):
         self.decision_client = decision_client
-        self.chat_client = chat_client
+        self.execute_client = execute_client
+        self.workspace = workspace
+        self.execute_session = ExecuteSession(execute_system_prompt(workspace))
         self.harness = harness
         self.tools = tools
         self.history = history or History()
@@ -112,6 +129,12 @@ class Router:
         self.summarize_harness = summarize_harness
         self.max_tool_steps = max_tool_steps
         self.decision_fallback = decision_fallback
+        self.escalate_to_harness = escalate_to_harness
+        self.harness_enabled = harness_enabled
+
+    @property
+    def execute_session_id(self) -> str:
+        return self.execute_session.session_id
 
     # ---------------------------------------------------------------- public
 
@@ -152,25 +175,48 @@ class Router:
                     text=local.text,
                     detail=f"本地规则: {local.rule}",
                     confidence=decision.confidence,
-                    meta={"rule": local.rule},
+                    meta={"rule": local.rule, "execute_session": self.execute_session_id},
                 )
             # No local template: speaking "好的。" to a real question would be
-            # worse than spending one LLM call.
-            self._progress(on_progress, "本地直答没有匹配规则，改走大模型")
-            result = self._run_llm(text, context_messages, cancel_event, on_progress, hint)
+            # worse than spending one DeepSeek call.
+            self._progress(on_progress, "本地直答没有匹配规则，改走 execute_with_llm")
+            result = self._run_execute(
+                text, context_messages, context_text, cancel_event, on_progress, hint
+            )
             result.decision = decision.choice
             result.meta["direct_fallback"] = True
             return result
 
         if decision.choice == "execute_with_llm":
-            result = self._run_llm(text, context_messages, cancel_event, on_progress, hint)
-            result.decision = decision.choice
+            result = self._run_execute(
+                text, context_messages, context_text, cancel_event, on_progress, hint
+            )
+            if not result.meta.get("escalated"):
+                result.decision = decision.choice
             result.confidence = decision.confidence
             if decision_error:
                 result.meta["decision_error"] = decision_error
             return result
 
         if decision.choice == "execute_with_harness":
+            if not self.harness_enabled:
+                # The real dsh backend is temporarily disabled.  Route the
+                # decision through the focused DeepSeek executor instead.
+                self._progress(
+                    on_progress,
+                    "harness 后端已禁用，改用 execute_with_llm（DeepSeek + 工具）",
+                )
+                result = self._run_execute(
+                    text, context_messages, context_text, cancel_event, on_progress, hint
+                )
+                result.decision = "execute_with_harness"
+                result.action = "execute"
+                result.meta["harness_disabled"] = True
+                result.meta["routed_to"] = "execute_with_llm"
+                result.confidence = decision.confidence
+                if decision_error:
+                    result.meta["decision_error"] = decision_error
+                return result
             result = self._run_harness(text, context_text, cancel_event, on_progress, hint)
             result.decision = decision.choice
             result.confidence = decision.confidence
@@ -180,70 +226,120 @@ class Router:
 
         raise AgentError(f"未知决策: {decision.choice}")
 
-    # ---------------------------------------------------------------- llm
+    # ---------------------------------------------------------------- execute
 
-    def _run_llm(self, text: str, context_messages: list[dict[str, str]],
-                 cancel_event: threading.Event | None,
-                 on_progress: ProgressFn | None, hint: str = "") -> RouteResult:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": CHAT_SYSTEM}]
-        messages.extend(context_messages)
-        content = text
-        if hint and hint.strip() and hint.strip() != text:
-            content = f"{text}\n（前台理解：{hint[:300]}）"
-        messages.append({"role": "user", "content": content})
+    def _run_execute(self, text: str, context_messages: list[dict[str, str]],
+                     context_text: str, cancel_event: threading.Event | None,
+                     on_progress: ProgressFn | None, hint: str = "") -> RouteResult:
+        if self.execute_client is None:
+            raise AgentError(
+                "execute_with_llm 需要 DeepSeek Flash：请 export DEEPSEEK_API_KEY，"
+                "或用 --deepseek-key-file 指定密钥文件"
+            )
 
-        tools = self.tools.schemas() if self.tools is not None else None
-        detail: list[str] = []
-        last_content = ""
+        session = self.execute_session
+        try:
+            with session.lock:
+                # On the first execute turn, seed the session with the turns
+                # that happened before it (direct replies, harness results).
+                session.seed(context_messages)
 
-        for step in range(self.max_tool_steps):
-            self._check_cancel(cancel_event)
-            result = self.chat_client.complete(messages, tools=tools or None)
-            self._check_cancel(cancel_event)
-            if result.tool_calls:
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": result.content or "",
-                        "tool_calls": result.tool_calls,
-                    }
-                )
-                for call in result.tool_calls:
+                content = text
+                if hint and hint.strip() and hint.strip() != text:
+                    content = f"{text}\n（前台理解：{hint[:300]}）"
+                session.add_user(content)
+                messages = session.messages
+
+                tools = self.tools.schemas() if self.tools is not None else None
+                detail: list[str] = []
+                last_content = ""
+
+                for _step in range(self.max_tool_steps):
                     self._check_cancel(cancel_event)
-                    name, arguments, call_id = self._parse_tool_call(call)
-                    self._progress(on_progress, f"调用工具：{name}")
-                    output = "ERROR: 工具未启用"
-                    if self.tools is not None:
-                        output = self.tools.execute(name, arguments, cancel_event)
-                    detail.append(f"[tool {name}] {arguments} -> {output[:500]}")
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "content": output[:8000],
-                        }
+                    result = self.execute_client.complete(messages, tools=tools or None)
+                    self._check_cancel(cancel_event)
+                    if result.tool_calls:
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": result.content or "",
+                                "tool_calls": result.tool_calls,
+                            }
+                        )
+                        for call in result.tool_calls:
+                            self._check_cancel(cancel_event)
+                            name, arguments, call_id = self._parse_tool_call(call)
+                            self._progress(on_progress, f"调用工具：{name}")
+                            output = "ERROR: 工具未启用"
+                            if self.tools is not None:
+                                output = self.tools.execute(name, arguments, cancel_event)
+                            detail.append(f"[tool {name}] {arguments} -> {output[:500]}")
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": output[:8000],
+                                }
+                            )
+                        continue
+
+                    last_content = result.content.strip()
+                    if last_content:
+                        session.add_assistant(last_content)
+                        break
+                    raise AgentError("大模型返回了空内容")
+
+                if not last_content:
+                    raise ToolLoopExhausted(
+                        f"工具调用超过 {self.max_tool_steps} 步，未得到最终回答",
+                        "\n".join(detail),
                     )
-                continue
 
-            last_content = result.content.strip()
-            if last_content:
-                break
-            raise AgentError("大模型返回了空内容")
-
-        if not last_content:
-            raise AgentError(f"工具调用超过 {self.max_tool_steps} 步，未得到最终回答")
-
-        speech = sanitize_speech(last_content, self.speech_limit)
-        if not speech:
-            raise AgentError("大模型回答无法转成语音文本")
-        self.history.add_assistant(speech)
-        return RouteResult(
-            decision="execute_with_llm",
-            action="llm",
-            text=speech,
-            detail="\n".join(detail) or last_content,
-            meta={"tool_steps": len(detail)},
-        )
+                speech = sanitize_speech(last_content, self.speech_limit)
+                if not speech:
+                    raise AgentError("大模型回答无法转成语音文本")
+                self.history.add_assistant(speech)
+                return RouteResult(
+                    decision="",
+                    action="execute",
+                    text=speech,
+                    detail="\n".join(detail) or last_content,
+                    meta={
+                        "tool_steps": len(detail),
+                        "execute_session": session.session_id,
+                    },
+                )
+        except ToolLoopExhausted as exc:
+            with session.lock:
+                session.add_assistant("（本轮工具调用步数用完，未得到最终回答。）")
+            if not self.escalate_to_harness or not self.harness_enabled:
+                raise
+            self._progress(
+                on_progress,
+                "聚焦修改用完工具步数，升级到 harness 继续完成",
+            )
+            note = (
+                "注意：应用先用聚焦修改（execute_with_llm）尝试过，但工具步数用完仍未完成。"
+                "请先检查当前工作区，确认是否已有部分修改，再继续完成任务并验证。"
+            )
+            result = self._run_harness(
+                text,
+                context_text,
+                cancel_event,
+                on_progress,
+                hint,
+                escalation_note=note,
+            )
+            result.meta["escalated"] = True
+            result.meta["original_decision"] = "execute_with_llm"
+            result.meta["execute_detail"] = exc.detail
+            result.meta["execute_session"] = session.session_id
+            if exc.detail:
+                result.detail = (
+                    "--- 聚焦修改尝试（未完成） ---\n"
+                    f"{exc.detail}\n\n--- harness ---\n{result.detail}"
+                )
+            return result
 
     @staticmethod
     def _parse_tool_call(call: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
@@ -267,12 +363,19 @@ class Router:
 
     def _run_harness(self, text: str, context_text: str,
                      cancel_event: threading.Event | None,
-                     on_progress: ProgressFn | None, hint: str = "") -> RouteResult:
+                     on_progress: ProgressFn | None, hint: str = "",
+                     escalation_note: str = "") -> RouteResult:
+        if self.harness is None:
+            raise AgentError(
+                "harness 后端未启用；加 --harness-enabled 或改用 execute_with_llm"
+            )
         prompt = text
         if hint and hint.strip() and hint.strip() != text:
             prompt = f"{text}\n\n前台理解：{hint[:500]}"
+        if escalation_note:
+            prompt = f"{escalation_note}\n\n当前任务：\n{prompt}"
         if context_text:
-            prompt = f"对话上下文（供参考）：\n{context_text}\n\n当前任务：\n{prompt}"
+            prompt = f"对话上下文（供参考）：\n{context_text}\n\n{prompt}"
 
         self._progress(on_progress, "交给执行代理处理")
         result = self.harness.run(prompt, cancel_event=cancel_event, on_progress=on_progress)
@@ -309,9 +412,11 @@ class Router:
         )
 
     def _summarize(self, raw: str, cancel_event: threading.Event | None) -> str:
+        if self.execute_client is None:
+            return ""
         try:
             self._check_cancel(cancel_event)
-            result = self.chat_client.complete(
+            result = self.execute_client.complete(
                 [
                     {"role": "system", "content": HARNESS_SUMMARY_PROMPT},
                     {"role": "user", "content": raw[:6000]},
@@ -338,6 +443,7 @@ class Router:
             raise TaskCancelled("任务已取消")
 
     def cancel_active(self) -> None:
-        self.harness.cancel_active()
+        if self.harness is not None:
+            self.harness.cancel_active()
         if self.tools is not None:
             self.tools.cancel_active()

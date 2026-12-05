@@ -11,10 +11,11 @@
                           input_transcript.delta │ session.delegation.created
                                                  ▼
                                      decision-model（三选一）
-                       ┌─────────────────────────┼─────────────────────────┐
-                   direct_reply             execute_with_llm         execute_with_harness
-                   本地规则/时间               qwen3.8-flash + 本地工具      dsh --profile headless
-                       └─────────────────────────┼─────────────────────────┘
+                    ┌────────────────────────────┼────────────────────────────┐
+               direct_reply              execute_with_llm            execute_with_harness
+               本地规则/时间              deepseek-flash 非思考         dsh（默认禁用→execute）
+                                          对话 + 读写文件/改代码        仅非常复杂的多步任务
+                    └────────────────────────────┼────────────────────────────┘
                                      qwen3-tts-flash / say
                                                  │
                          ffplay ◄──────── 24 kHz WAV / PCM ────────► 扬声器
@@ -25,14 +26,35 @@
 | 决策 | 本项目的执行逻辑 | 例子 |
 | --- | --- | --- |
 | `direct_reply` | `rt_agent/direct.py` 本地规则直接给出文本（问候、感谢、自我介绍、时间日期等），不调用 LLM | “你好”“介绍一下你自己”“现在几点” |
-| `execute_with_llm` | 调 `qwen3.8-flash`；**默认关闭思考**（`enable_thinking=false`），带一个很小的本地工具循环（列目录、读文件、执行单条命令、取时间），适合“一次 LLM 或单步工具调用” | “把这句话翻译成英文”“列出当前目录的文件” |
-| `execute_with_harness` | 调 `dsh --profile headless --json "<任务>"`，流式读取执行进度，结束后用 LLM 压缩成一句可播报的结论 | “修一下这个 bug 并补测试”“在 /tmp 下建一个项目并运行测试” |
+| `execute_with_llm` | 调 `deepseek-flash`，**非思考模式**，带读写文件/精确编辑/命令/测试工具；普通对话、解释、翻译、写作、分析和代码修改都走这里 | “解释一下什么是幂等”“把这句话翻译成英文”“给 add 函数加参数校验”“列出当前目录” |
+| `execute_with_harness` | **真实 dsh 后端默认禁用**，默认改走 `execute_with_llm`；加 `--harness-enabled` 才调用 `dsh --profile headless` | “从零创建多模块项目并补测试”“跨模块重构并迁移框架” |
 
-决策标准的 `CRITERIA` / `INSTRUCTIONS` 与参考实现保持一致，见
-[`rt_agent/services.py`](rt_agent/services.py)。
+核心边界：
+
+- **direct_reply**：完全不需要模型和工具的最短回答。
+- **execute_with_llm**：所有需要大模型的普通请求——对话、解释、翻译、写作、总结、分析，
+  以及读写文件、运行命令/测试、局部修改代码。DeepSeek Flash 在**同一个持久会话**中完成。
+- **execute_with_harness**：只有明确跨文件、跨模块、需要多轮规划—执行—验证—迭代的
+  复杂编程任务，或从零创建多模块/CLI/测试的完整项目才选。普通问答、单文件修改、
+  加一个函数、改配置、修一个明确 bug，一律不走 harness。
+
+> `chat_with_llm` 已移除；原先的对话问题现在全部路由到 `execute_with_llm`。
+
+> **当前默认关闭真实 harness 后端**：决策仍可以是 `execute_with_harness`，但执行时会落到
+> `execute_with_llm`（DeepSeek + 工具），并在结果里标记 `harness_disabled`。
+> 需要恢复真实 `dsh` 时加 `--harness-enabled`。
 
 > `direct_reply` 只用于确实能本地直答的输入；如果决策为 `direct_reply` 但本地规则
-> 没命中（例如“解释一下幂等”被低置信度误判），会回退一次 LLM，而不是硬说“好的”。
+> 没命中，会回退一次 `execute_with_llm`，而不是硬说“好的”。
+
+## 每个语音进程一个 DeepSeek session
+
+- 每次启动 `rt_developer_agent.py`，都会新建一个 `ExecuteSession`（启动日志打印
+  `execute session: xxxxxxxxxxxx`）。
+- 该进程内所有 `execute_with_llm` 调用都复用同一个 session：消息列表里保留之前的
+  用户问题、助手回答、工具调用和工具结果，所以可以自然追问“继续”“再改一下”。
+- 同一次运行内多个 execute 任务会被 session 锁串行化，避免并发写乱同一段对话。
+- 关闭语音进程后 session 不会持久化；下次启动是全新的 session。
 
 ## 关键设计
 
@@ -45,7 +67,27 @@
 `summary`。例如用户说“介绍一下你自己”，前台可能把 summary 改写成“准备一段自我介绍”，
 那样会被误判成 `execute_with_llm`。`summary` 只作为后端提示（“前台理解”）传入。
 
-### 2. 路由结果用独立 TTS 播报
+### 2. 唯一的执行模型：DeepSeek Flash + 持久 session
+
+`chat_with_llm` 已经移除，普通对话和代码修改都由 **`execute_with_llm`** 承担：
+
+- 模型：`deepseek-flash`，请求体 `thinking={"type":"disabled"}`（非思考模式）。
+- 每次语音启动创建一个 `ExecuteSession`，进程内所有 execute 调用复用同一个消息列表；
+  之前的用户问题、助手回答、工具调用和工具结果都会保留，支持“继续”“再改一下”这类追问。
+- 工具循环最多 8 步（`--tool-steps` 可调），工具包括：
+  - `read_file` / `list_directory`
+  - `edit_file` 唯一匹配的最小替换
+  - `write_file` 创建新文件或整体重写
+  - `run_command` 跑测试/验证
+  - `get_current_time`
+- 只是对话/解释/翻译时，模型直接回答，不调用工具。
+- 用完工具步数且启用了真实 harness 时，才自动升级到 harness。
+
+DeepSeek 的认证读取 `DEEPSEEK_API_KEY`，也可以用 `--deepseek-key-file` 指定文件；
+endpoint 默认 `https://api.deepseek.com`，可用 `--deepseek-base-url` 或
+`DEEPSEEK_BASE_URL` 覆盖。
+
+### 3. 路由结果用独立 TTS 播报
 
 实测中，Client 模式的 `session.commentary.append` 在**长时间任务**结束后不一定能让
 前台模型重新开口（前台轮次已经结束）。为了保证 harness 跑几分钟后结果仍能播出来，
@@ -57,7 +99,7 @@
 
 `--tts off` 会退回“让前台模型播报 commentary”的旧行为；短任务通常可以，长任务可能没有声音。
 
-### 3. 持续收音与语音打断
+### 4. 持续收音与语音打断
 
 - 麦克风一直以 20 ms 帧上行；`turn_detection.type = duplex`，前台边说边听。
 - 本地 RMS 检测：前台或 TTS 正在出声时，连续约 80 ms 的用户语音会触发打断，
@@ -70,14 +112,14 @@
 > 外放时 Mac 麦克风会拾取扬声器声音，可能误触发打断或让模型自问自答。
 > 建议戴耳机；没有耳机时用 `R+T` 暂停，或加 `--no-barge-in`。
 
-### 4. 前台没委派时的 ASR 兜底
+### 5. 前台没委派时的 ASR 兜底
 
 前台模型偶尔会直接回答短问候，或干脆不委派。主循环会累计
 `input_transcript.delta`；如果 1.8 秒内既没有委派、前台也没有输出字幕，就把这段
 ASR 文本当成一轮任务，走同一套决策路由（`synthetic` 任务，不回传 `commentary`）。
 这样“你好”这类短输入也不会没有响应。
 
-### 5. 重复委派合并与幂等
+### 6. 重复委派合并与幂等
 
 前台模型经常对同一轮发出 2~3 个 `delegation.created`。`TaskManager` 按规范化文本
 合并到同一个任务，只执行一次；任务完成后 6 秒内再次收到同一任务，直接重放结果，
@@ -90,12 +132,32 @@ cd rt-developer
 python3 -m pip install -r requirements.txt
 brew install ffmpeg                 # 需要 ffmpeg 和 ffplay
 
-export ALIYUN_API_KEY=sk-...
-# 或者：python3 voice_router.py --key-file /path/to/.apikey
+export ALIYUN_API_KEY=sk-...        # Qwen / live / decision / TTS
+export DEEPSEEK_API_KEY=sk-...      # execute_with_llm + harness
+export WORKSPACE=/path/to/project   # 必填：所有操作的工作目录
 
-python3 voice_router.py --check     # 先自检依赖、key、decision 端点
-python3 voice_router.py             # 开始持续语音对话
+python3 rt_developer_agent.py "$WORKSPACE" --check
+python3 rt_developer_agent.py "$WORKSPACE"
 ```
+
+### 工作目录（必填）
+
+第一个位置参数是工作目录，可以是仓库根目录或任意项目目录：
+
+```bash
+python3 rt_developer_agent.py /Users/me/code/my-project
+```
+
+启动后程序会：
+
+1. 校验目录存在且是目录；
+2. `chdir` 到该目录；
+3. 把该目录传给 DeepSeek 的 `read_file` / `write_file` / `edit_file` /
+   `run_command` 工具和 harness；
+4. 在 execute session 的系统提示里写明“当前工作目录”。
+
+所以后续所有大模型请求产生的文件读写、命令执行和测试都默认以这个目录为基准，
+不再使用 rt-developer 自己的目录。`--route`、`--check`、`--replay` 也需要传工作目录。
 
 如果没有设置 `ALIYUN_API_KEY`，程序会依次查找：
 
@@ -104,32 +166,46 @@ python3 voice_router.py             # 开始持续语音对话
 3. `../maas-101/aliyun/.apikey`（本机工作区的便捷回退）
 4. `RT_AGENT_KEY_FILE`
 
-### harness 的凭证
+### DeepSeek 凭证
 
-`execute_with_harness` 实际执行 `dsh --profile headless`。`dsh` 需要自己的模型凭证，
-且**不会**自动继承正在运行的 DSH Web/TUI 进程里的凭证。启动语音进程前在同一个 shell 里：
+`execute_with_llm` 需要 DeepSeek；`execute_with_harness` 默认已改走 `execute_with_llm`，
+所以默认只需要 `execute_with_llm` 的 key。若加 `--harness-enabled` 启用真实 harness：
+
+- `execute_with_llm` 直接调 `https://api.deepseek.com/chat/completions`；
+- `execute_with_harness` 执行 `dsh --profile headless`，`dsh` 也需要同一把 key。
+
+启动语音进程前在同一个 shell 里：
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...
+# 或者：python3 rt_developer_agent.py "$WORKSPACE" --deepseek-key-file /path/to/key
 ```
 
-否则 harness 会返回 `MISSING_CREDENTIAL: ... no API key for provider route "deepseek-official"`。
+`dsh` **不会**自动继承正在运行的 DSH Web/TUI 进程里的凭证。缺 key 时：
+
+- `execute_with_llm` 会播报“需要 DeepSeek Flash：请 export DEEPSEEK_API_KEY…”；
+- harness 会返回 `MISSING_CREDENTIAL: ... no API key for provider route "deepseek-official"`。
 
 ## 不连语音的用法
 
 ```bash
 # 只看决策与执行结果，不连麦克风
-python3 voice_router.py --route "你好"
-python3 voice_router.py --route "把这句话翻译成英文：今天天气不错"
-python3 voice_router.py --route "列出当前目录的文件"
-python3 voice_router.py --route "在 /tmp 下新建 add.py 实现加法，再写测试并运行"
-python3 voice_router.py --route "取消"
+export WORKSPACE=/tmp
+python3 rt_developer_agent.py "$WORKSPACE" --route "你好"                         # direct_reply
+python3 rt_developer_agent.py "$WORKSPACE" --route "把这句话翻译成英文：今天天气不错"  # execute_with_llm
+python3 rt_developer_agent.py "$WORKSPACE" --route "列出当前目录的文件"           # execute_with_llm
+python3 rt_developer_agent.py "$WORKSPACE" --route "给 add.py 的 add 函数加参数校验"  # 会真的改文件
+python3 rt_developer_agent.py "$WORKSPACE" --route "跨模块重构整个项目并补全测试"    # 默认走 DeepSeek
+# 需要真实 dsh harness 时：
+python3 rt_developer_agent.py "$WORKSPACE" --harness-enabled --route "跨模块重构整个项目并补全测试"
+python3 rt_developer_agent.py "$WORKSPACE" --route "取消"
 
 # JSON 输出，便于脚本消费
-python3 voice_router.py --json --route "解释一下什么是幂等"
+python3 rt_developer_agent.py "$WORKSPACE" --json --route "解释一下什么是幂等"
 ```
 
-`--route` 会真实调用 decision-model / LLM / harness，适合验证端到端路由。
+`--route` 会真实调用 decision-model / DeepSeek / harness（可选），适合验证端到端路由。
+`execute_with_llm` 会真的读写文件，先用 `/tmp` 或测试仓库验证。
 
 ### 用录音回放联调
 
@@ -139,7 +215,7 @@ say -v Tingting -o /tmp/q.aiff "你好，请介绍一下你自己"
 ffmpeg -i /tmp/q.aiff -ar 16000 -ac 1 -f s16le /tmp/q.pcm
 
 # 代替麦克风走完整实时会话；--no-playback 只打印
-python3 voice_router.py --replay /tmp/q.pcm --no-playback --tts off
+python3 rt_developer_agent.py "$WORKSPACE" --replay /tmp/q.pcm --no-playback --tts off
 ```
 
 回放模式会持续保持会话，直到任务完成、TTS 播完且静默数秒后自动退出。
@@ -148,6 +224,7 @@ python3 voice_router.py --replay /tmp/q.pcm --no-playback --tts off
 
 | 参数 | 说明 |
 | --- | --- |
+| `<workspace>` | **必填**；工作目录，后续所有模型操作都以此目录为基准 |
 | `--voice qingyou` | 前台音色（`yunshu` / `xiaoman` / `wanfeng` / `qingyou` / `poxiao` / `maiya` / `wulong` / `xuesong`） |
 | `--mic :default` | ffmpeg avfoundation 输入设备 |
 | `--barge-in / --no-barge-in` | 是否允许开口打断，默认开 |
@@ -157,14 +234,19 @@ python3 voice_router.py --replay /tmp/q.pcm --no-playback --tts off
 | `--no-playback` | 只打印，不播放任何声音 |
 | `--no-hotkey` | 不注册全局 R+T，仅保留终端回车 |
 | `--decision-model decision-model` | 决策模型名 |
-| `--chat-model qwen3.8-flash` | LLM 模型名 |
-| `--enable-thinking / --no-enable-thinking` | 是否启用 Qwen 思考；默认关闭，降低语音延迟 |
-| `--harness-cmd "dsh --profile headless"` | harness 命令 |
-| `--harness-cwd /path` | harness 工作目录 |
+| `--deepseek-model deepseek-flash` | `execute_with_llm` 使用的 DeepSeek 模型 |
+| `--deepseek-key-file PATH` | DeepSeek API Key 文件；默认读 `DEEPSEEK_API_KEY` |
+| `--deepseek-base-url URL` | DeepSeek endpoint，默认 `https://api.deepseek.com` |
+| `--deepseek-timeout 120` | DeepSeek 请求超时秒数 |
+| `--tool-steps 8` | `execute_with_llm` 的最大工具调用步数 |
+| `--escalate-to-harness / --no-escalate-to-harness` | 聚焦修改用完工具步数后是否自动升级到 harness，默认开（仅 `--harness-enabled` 时生效） |
+| `--enable-thinking / --no-enable-thinking` | 是否启用 DeepSeek 思考；默认关闭 |
+| `--harness-enabled / --no-harness-enabled` | 是否启用真实 dsh harness；默认关闭，改走 execute_with_llm |
+| `--harness-cmd "dsh --profile headless"` | harness 命令（仅在启用时使用） |
 | `--harness-timeout 600` | harness 超时秒数 |
 | `--summarize-harness / --no-summarize-harness` | 是否用 LLM 把长结果压成一句播报 |
-| `--tools / --no-tools` | `execute_with_llm` 是否启用本地工具 |
-| `--command-tool / --no-command-tool` | 是否允许 LLM 调 `run_command` |
+| `--tools / --no-tools` | `execute_with_llm` 是否启用文件/命令工具（默认开） |
+| `--command-tool / --no-command-tool` | 是否允许 DeepSeek 调 `run_command` |
 | `--history-turns 6` | 带给后端的对话轮数 |
 | `--speech-limit 600` | 播报文本最大字符数（Qwen TTS 上限 600） |
 | `--workspace-id llm-xxx` | 改走业务空间专属域名（默认共享入口） |
@@ -182,7 +264,7 @@ python3 voice_router.py --replay /tmp/q.pcm --no-playback --tts off
 
 ```text
 rt-developer/
-├── voice_router.py          # 入口：参数、WebSocket 主循环、麦克风/播放、打断、兜底路由
+├── rt_developer_agent.py   # 入口：工作目录、WebSocket 主循环、麦克风/播放、打断、兜底路由
 ├── requirements.txt
 ├── rt_agent/
 │   ├── audio.py             # ffmpeg 麦克风、ffplay 播放、RMS、PCM 回放
@@ -191,11 +273,11 @@ rt-developer/
 │   ├── hotkey.py            # 全局 R+T
 │   ├── protocol.py          # delegation 解析、取消词、Markdown 清洗、harness NDJSON
 │   ├── router.py            # 决策 → 执行 → 播报文本；会话历史
-│   ├── services.py          # SystemOne 决策、Qwen chat、harness、本地工具
+│   ├── services.py          # SystemOne 决策、DeepSeek execute/session、harness、本地工具
 │   ├── tasks.py             # 任务线程池、进度/结果 outbox、去重、取消
 │   ├── tts.py               # qwen3-tts-flash / say 播报与打断
 │   └── ui.py                # 终端输出
-└── tests/                   # 66 个标准库单元测试
+└── tests/                   # 80 个标准库单元测试
 ```
 
 ## 测试
@@ -206,14 +288,18 @@ python3 -m unittest discover -s tests -v
 ```
 
 覆盖：本地直答规则、delegation 解析与去重 key、取消词、Markdown/代码块清洗、
-harness NDJSON、Router 三种路由与工具循环、`TaskManager` 合并/幂等/取消/synthetic
-任务、本地工具、TTS endpoint 与禁用/打断、chat 请求默认关闭 `enable_thinking`。
+harness NDJSON、Router 三种路由与工具循环/session 复用/升级、`TaskManager` 合并/幂等/取消/synthetic
+任务、本地工具（含 write_file/edit_file）、TTS endpoint 与禁用/打断、
+DeepSeek `thinking={"type":"disabled"}`、同一进程内 execute session 复用。
 
 ## 排查
 
 | 现象 | 处理 |
 | --- | --- |
 | `HTTP 401` | `ALIYUN_API_KEY` 无效，或 key 与 workspace 不属于同一账号 |
+| DeepSeek `HTTP 401` | `DEEPSEEK_API_KEY` 无效；`execute_with_llm` 和 harness 都用它 |
+| 语音说“需要 DeepSeek Flash” | 启动 shell 没有 `DEEPSEEK_API_KEY`；export 后重启语音进程 |
+| 代码修改没生效 | 看终端 `[tool edit_file/write_file]` 结果；`old_text` 必须唯一匹配，先 `read_file` 确认原文 |
 | `HTTP 403 Endpoint.AccessDenied` | 业务空间 ID、地域、key 不匹配；先去掉 `--workspace-id` 走共享入口 |
 | 麦克风没有声音 | 系统设置 → 隐私与安全性 → 麦克风，给终端授权；`ffmpeg -f avfoundation -list_devices true -i ""` 查设备 |
 | 有字幕没声音 | 检查系统输出；`--no-playback` 对比；TTS 是否 `--tts off` |
@@ -232,5 +318,9 @@ harness NDJSON、Router 三种路由与工具循环、`TaskManager` 合并/幂�
 - 路由结果的语音来自 TTS，和前台模型的音色不同；前台只保留很短的确认语。
 - 6 秒内完全相同的委派会被当成前台重复事件而忽略（避免委派循环）；想再听一遍请换个说法，或等窗口过去。
 - ASR 兜底用 1.8 秒静默判断轮次，用户中途长停顿可能被提前截断。
-- `dsh` 会在当前工作目录执行真实操作；语音指令会直接触发文件和命令操作，注意使用范围。
-- Qwen TTS 与 harness 都会产生额外费用/延迟；长任务播报会等 TTS 合成和播放完成。
+- `execute_with_llm` 会直接读写当前目录/指定路径的文件，`dsh` 也会执行真实操作；
+  语音指令会直接触发文件和命令操作，注意使用范围，重要仓库先备份或先用 `/tmp` 验证。
+- Qwen TTS、DeepSeek 与 harness 都会产生额外费用/延迟；长任务播报会等 TTS 合成和播放完成。
+- `execute_with_llm` 是为“局部、聚焦”的修改设计的；如果 8 步工具调用内没做完，
+  真实 harness 启用时会自动升级；默认 harness 禁用，所以大任务可能直接报“工具调用超过 8 步”。
+  可以加大 `--tool-steps`，或加 `--harness-enabled` 使用真实 dsh。

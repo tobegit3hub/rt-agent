@@ -249,7 +249,7 @@ class TaskManager:
     def _print_result(self, result: RouteResult) -> None:
         self.printer.log(f"路由：{result.describe()}", prefix="→")
         self.printer.log(f"播报：{result.text}", prefix="🔊")
-        if result.action in ("harness",) or result.meta.get("tool_steps"):
+        if result.action in ("harness", "execute") or result.meta.get("tool_steps"):
             detail = (result.detail or "").strip()
             if detail and detail != result.text:
                 clipped = detail if len(detail) <= 1500 else detail[:1500] + "\n…（已截断）"

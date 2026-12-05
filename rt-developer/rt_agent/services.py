@@ -1,4 +1,6 @@
-"""Backends behind the three routes: decision-model, Qwen chat, and the harness.
+"""Backends behind the three routes: decision-model, DeepSeek execution
+(conversation + code, one persistent session per voice run), and the optional
+harness.
 
 Everything here is standard library only.  The HTTP shape follows the
 ``execute_tool_decision`` reference implementation (System One payload,
@@ -17,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,50 +34,64 @@ OFFICIAL_BASE = "https://{workspace}.{region}.maas.aliyuncs.com/compatible-mode/
 OFFICIAL_LIVE = "wss://{workspace}.{region}.maas.aliyuncs.com/api-ws/v1/live"
 
 DEFAULT_DECISION_MODEL = "decision-model"
-DEFAULT_CHAT_MODEL = "qwen3.8-flash"
+DEFAULT_EXECUTE_MODEL = "deepseek-flash"
+DEFAULT_DEEPSEEK_BASE = "https://api.deepseek.com"
 DEFAULT_HARNESS = "dsh --profile headless"
 
 MODES = ("direct_reply", "execute_with_llm", "execute_with_harness")
 
-# Verbatim from maas-101/aliyun/execute_tool_decision/decision.py so the voice
-# router classifies input exactly like the reference CLI.
+# Three-way router.  execute_with_llm now covers both ordinary conversation
+# and focused code/local operations on DeepSeek Flash (thinking off); the
+# harness is reserved for genuinely complex, multi-step coding work.
 CRITERIA = {
     "direct_reply": (
-        "简单问候、闲聊、寒暄，或无需推理的概念解释、简单事实，"
-        "既不需要调用工具，也不需要 LLM 生成回答。"
-        "例：你好、在吗、谢谢、介绍一下你自己。"
+        "简单问候、寒暄、感谢、自我介绍、时间日期等，不需要大模型生成内容，"
+        "也不需要任何工具。例：你好、谢谢、现在几点、介绍一下你自己。"
     ),
     "execute_with_llm": (
-        "一次 LLM 调用，或一次明确的工具调用（单步）即可完成：需要模型理解、推理、"
-        "分析、写作或翻译，但不改动代码、不需要多步有依赖的执行。"
-        "典型包括单步工具调用，如列出本地目录、读取指定文件、运行一条给定命令、"
-        "访问给定 URL、搜索新闻或网页、查天气；也包括纯 LLM 任务，"
-        "如解释代码、分析报错根因、比较两个方案、润色或翻译文字。"
+        "所有需要大模型的普通请求：对话、解释、推理、翻译、写作、总结、分析文本，"
+        "以及读写本地文件、运行命令/测试、对已有代码做局部聚焦的修改。"
+        "例：解释一下幂等、翻译一段话、分析报错、写文案、给函数加参数校验、"
+        "修一个明确的 bug、改配置、列出目录、运行测试。"
+        "不要选此项：从零创建完整的多文件项目、跨模块重构、需要反复规划迭代的任务。"
     ),
     "execute_with_harness": (
-        "需要修改代码、生成代码，或跨文件、多步骤、长链条地操作环境，"
-        "依赖规划—执行—验证—迭代的完整 agent 循环。"
-        "例：修 bug 并改代码、实现新功能、跨模块重构、框架迁移、"
-        "端到端排查、实现功能并补测试、批量修改多个文件。"
+        "只有非常复杂的编程任务才使用：从零创建包含多个模块、CLI 和单元测试的完整项目，"
+        "或明确涉及跨文件/跨模块重构、架构或框架迁移、实现完整新功能、端到端排查，"
+        "或需要多轮规划—执行—验证—迭代且步骤相互依赖（通常工具调用会超过 8 步）。"
+        "普通的单文件修改、加一个函数、改配置、修一个明确 bug、普通问答，一律不要选此项。"
     ),
 }
 
 INSTRUCTIONS = (
-    "你是编码 Agent 的任务路由器。阅读用户输入，判断完成任务所需的执行方式，"
-    "在三个选项中选择最匹配的一个。只依据任务本身是否需要调用工具、"
-    "是否需要改代码/生成代码、以及步骤数量来判断："
-    "简单问候和无需工具的直接回答选 direct_reply；"
-    "一次 LLM 调用、或一次单步工具调用就能完成（哪怕需要推理），"
-    "例如列目录、读文件、运行一条命令、搜索新闻、访问网页、翻译润色，选 execute_with_llm；"
-    "一旦要改代码、生成代码，或需要多个有依赖的工具步骤，就选 execute_with_harness。"
-    "不要因为输入很长或措辞复杂就选择更重的路径。"
+    "你是 Agent 的任务路由器。阅读用户输入，在三个选项中选择最匹配的一个。"
+    "判断顺序：不需要模型也不需要工具的直接回答选 direct_reply；"
+    "其余需要大模型的请求（对话、解释、翻译、写作、总结、分析、读写文件、"
+    "运行命令/测试、局部修改代码）都选 execute_with_llm；"
+    "只有从零搭建多文件/多模块项目、创建 CLI 和测试，或明确复杂、跨文件、"
+    "需要多轮规划和反复验证、预计工具调用会超过 8 步的编程任务，才选 execute_with_harness。"
+    "优先选择更轻的路径，不要因为输入长、措辞复杂或听起来重要就升级到 harness。"
 )
 
-CHAT_SYSTEM = (
-    "你是实时语音助手。用简体中文口语回答，简洁自然，通常不超过三句话；"
-    "不要输出 Markdown、列表、表格或代码块。需要查看本地文件或运行命令时，"
-    "调用提供的工具，并把工具结果转述成一句口语结论。"
+EXECUTE_SYSTEM = (
+    "你是 RT 语音助手的后台执行模型。你可以进行对话、解释、推理、翻译、写作、总结，"
+    "也可以读取、创建和修改本地文件，运行命令和测试。"
+    "如果只是对话、解释、翻译或写作，直接用简洁的简体中文口语回答，通常不超过三句话"
+    "（用户明确要求详细时除外），不必调用工具。"
+    "如果需要修改代码：先读取相关文件；优先用 edit_file 做精确的最小修改，"
+    "只有创建新文件或整体重写时才用 write_file；修改后运行相关测试或命令验证。"
+    "最终用简洁的简体中文说明结论或改了什么、验证结果如何，不要粘贴大段代码，"
+    "不要输出 Markdown 标题或表格。"
 )
+
+def execute_system_prompt(workspace: str | None = None) -> str:
+    if not workspace:
+        return EXECUTE_SYSTEM
+    return (
+        f"{EXECUTE_SYSTEM}\n"
+        f"当前工作目录：{workspace}。文件路径和命令默认以这个目录为基准。"
+    )
+
 
 HARNESS_SUMMARY_PROMPT = (
     "把下面的执行结果压缩成一句适合语音播报的中文结论，最多 80 字。"
@@ -126,6 +143,27 @@ def resolve_api_key(explicit: str | None = None) -> tuple[str, str]:
     raise AgentError(
         "缺少 API Key：请 export ALIYUN_API_KEY=sk-...，或用 --key-file 指向 .apikey"
     )
+
+
+def resolve_deepseek_key(explicit: str | None = None) -> tuple[str, str] | None:
+    """Return ``(key, source)`` for DeepSeek, or ``None`` when not configured.
+
+    The code-execution route and the harness both need this key.  ``explicit``
+    is a path passed via ``--deepseek-key-file``; otherwise DEEPSEEK_API_KEY is
+    read from the environment.
+    """
+    if explicit:
+        path = Path(explicit).expanduser()
+        if not path.exists():
+            raise AgentError(f"找不到 DeepSeek API Key 文件: {path}")
+        key = path.read_text(encoding="utf-8").strip()
+        if not key:
+            raise AgentError(f"DeepSeek API Key 文件为空: {path}")
+        return key, str(path)
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if key:
+        return key, "env:DEEPSEEK_API_KEY"
+    return None
 
 
 # --------------------------------------------------------------------- HTTP
@@ -256,14 +294,54 @@ class ChatResult:
     raw_message: dict[str, Any] = field(default_factory=dict)
 
 
+class ExecuteSession:
+    """One DeepSeek conversation session per voice run.
+
+    The voice process creates exactly one of these when it starts.  Every
+    ``execute_with_llm`` turn appends to the same message list, so follow-up
+    questions and later code edits see the earlier turns and tool results.
+    A lock serializes turns because the task pool may have more than one worker.
+    """
+
+    def __init__(self, system_prompt: str | None = None):
+        self.session_id = uuid.uuid4().hex[:12]
+        self.messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt or EXECUTE_SYSTEM}
+        ]
+        self.lock = threading.RLock()
+        self._seeded = False
+
+    def seed(self, messages: list[dict[str, str]]) -> None:
+        """On the first execute turn, prepend turns that happened before it."""
+        if self._seeded:
+            return
+        self._seeded = True
+        for message in messages:
+            role = message.get("role")
+            content = message.get("content")
+            if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                self.messages.append({"role": role, "content": content})
+
+    def add_user(self, content: str) -> None:
+        self.messages.append({"role": "user", "content": content})
+
+    def add_assistant(self, content: str) -> None:
+        self.messages.append({"role": "assistant", "content": content})
+
+    def turn_count(self) -> int:
+        return sum(1 for message in self.messages if message.get("role") == "user")
+
+
 class ChatClient:
-    def __init__(self, base_url: str, key: str, model: str = DEFAULT_CHAT_MODEL,
-                 timeout: float = 90.0, enable_thinking: bool = False):
+    def __init__(self, base_url: str, key: str, model: str,
+                 timeout: float = 90.0, enable_thinking: bool = False,
+                 provider: str = "qwen"):
         self.base_url = base_url.rstrip("/")
         self.key = key
         self.model = model
         self.timeout = timeout
         self.enable_thinking = enable_thinking
+        self.provider = provider
 
     def complete(self, messages: list[dict], tools: list[dict] | None = None,
                  timeout: float | None = None, max_tokens: int | None = None,
@@ -272,11 +350,16 @@ class ChatClient:
             "model": self.model,
             "messages": messages,
             "stream": False,
-            # Qwen3.8-flash returns reasoning_content by default; the voice
-            # path wants the short spoken answer with as little latency as
-            # possible, so thinking is off unless explicitly requested.
-            "enable_thinking": self.enable_thinking,
         }
+        # Both providers default to thinking on; the voice path wants the short
+        # answer with as little latency as possible.  Qwen and DeepSeek use
+        # different wire fields for the same switch.
+        if self.provider == "deepseek":
+            payload["thinking"] = {
+                "type": "enabled" if self.enable_thinking else "disabled"
+            }
+        else:
+            payload["enable_thinking"] = self.enable_thinking
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -539,7 +622,11 @@ class HarnessRunner:
 
 
 class LocalTools:
-    """Small, auditable tool set for the single-step ``execute_with_llm`` route."""
+    """File and command tools for the focused ``execute_with_llm`` route.
+
+    DeepSeek Flash uses these to read, edit, create and verify local code.
+    The harness remains the route for long multi-file work.
+    """
 
     def __init__(self, cwd: str | Path | None = None, command_timeout: float = 20.0,
                  allow_command: bool = True):
@@ -576,10 +663,46 @@ class LocalTools:
                             "path": {"type": "string", "description": "文件路径"},
                             "max_chars": {
                                 "type": "integer",
-                                "description": "最多返回的字符数，默认 4000",
+                                "description": "最多返回的字符数，默认 12000",
                             },
                         },
                         "required": ["path"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "创建或整体覆盖一个文本文件。修改已有代码时优先用 edit_file。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "文件路径"},
+                            "content": {"type": "string", "description": "完整文件内容"},
+                        },
+                        "required": ["path", "content"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "description": (
+                        "对文本文件做精确替换：old_text 必须只出现一次，"
+                        "否则会报错；适合最小化代码修改。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "文件路径"},
+                            "old_text": {"type": "string", "description": "要替换的原文，需唯一"},
+                            "new_text": {"type": "string", "description": "替换后的文本"},
+                        },
+                        "required": ["path", "old_text", "new_text"],
                         "additionalProperties": False,
                     },
                 },
@@ -631,7 +754,18 @@ class LocalTools:
             if name == "read_file":
                 return self._read_file(
                     str(arguments.get("path") or ""),
-                    int(arguments.get("max_chars") or 4000),
+                    int(arguments.get("max_chars") or 12000),
+                )
+            if name == "write_file":
+                return self._write_file(
+                    str(arguments.get("path") or ""),
+                    str(arguments.get("content") or ""),
+                )
+            if name == "edit_file":
+                return self._edit_file(
+                    str(arguments.get("path") or ""),
+                    str(arguments.get("old_text") or ""),
+                    str(arguments.get("new_text") or ""),
                 )
             if name == "get_current_time":
                 from datetime import datetime
@@ -682,6 +816,44 @@ class LocalTools:
             data = data[:max_chars] + f"\n…（已截断，共 {len(data)} 字符）"
         return data
 
+    def _write_file(self, path: str, content: str) -> str:
+        if not path:
+            return "ERROR: 缺少 path"
+        target = self._resolve(path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            return f"ERROR: 写入失败: {exc}"
+        return f"WROTE {target} ({len(content)} chars)"
+
+    def _edit_file(self, path: str, old_text: str, new_text: str) -> str:
+        if not path:
+            return "ERROR: 缺少 path"
+        if not old_text:
+            return "ERROR: old_text 不能为空"
+        target = self._resolve(path)
+        if not target.is_file():
+            return f"ERROR: 文件不存在: {target}"
+        try:
+            data = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return f"ERROR: 读取失败: {exc}"
+        count = data.count(old_text)
+        if count == 0:
+            return f"ERROR: 在 {target} 中找不到 old_text，请先 read_file 确认原文"
+        if count > 1:
+            return (
+                f"ERROR: old_text 在 {target} 中出现 {count} 次，"
+                "请提供更多上下文确保只匹配一处"
+            )
+        updated = data.replace(old_text, new_text, 1)
+        try:
+            target.write_text(updated, encoding="utf-8")
+        except OSError as exc:
+            return f"ERROR: 写入失败: {exc}"
+        return f"EDITED {target} (replaced 1 occurrence)"
+
     def cancel_active(self) -> None:
         with self._lock:
             proc = self._active
@@ -692,7 +864,7 @@ class LocalTools:
                      cancel_event: threading.Event | None) -> str:
         if not command.strip():
             return "ERROR: 缺少 command"
-        timeout = max(1.0, min(timeout, 60.0))
+        timeout = max(1.0, min(timeout, 120.0))
         proc = subprocess.Popen(
             command,
             shell=True,
