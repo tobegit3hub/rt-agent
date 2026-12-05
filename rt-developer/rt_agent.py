@@ -19,11 +19,11 @@ Controls:
     Ctrl+C        end the session
 
 Examples:
-    python3 rt_developer_agent.py /path/to/project
-    python3 rt_developer_agent.py /path/to/project --route "把这句话翻译成英文：今天天气不错"
-    python3 rt_developer_agent.py /path/to/project --route "修一下这个 bug 并补测试"
-    python3 rt_developer_agent.py /path/to/project --check
-    python3 rt_developer_agent.py /path/to/project --replay /tmp/question.pcm --no-playback
+    python3 rt_agent.py /path/to/project
+    python3 rt_agent.py /path/to/project --route "把这句话翻译成英文：今天天气不错"
+    python3 rt_agent.py /path/to/project --route "修一下这个 bug 并补测试"
+    python3 rt_agent.py /path/to/project --check
+    python3 rt_agent.py /path/to/project --replay /tmp/question.pcm --no-playback
 """
 
 from __future__ import annotations

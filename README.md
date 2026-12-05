@@ -74,15 +74,15 @@ brew install ffmpeg
 export ALIYUN_API_KEY=sk-...     # Qwen live / decision / TTS
 export DEEPSEEK_API_KEY=sk-...   # DeepSeek execute + harness
 
-python3 rt_developer_agent.py /path/to/your/project
+python3 rt_agent.py /path/to/your/project
 ```
 
 Useful commands:
 
 ```bash
-python3 rt_developer_agent.py /path/to/project --check
-python3 rt_developer_agent.py /path/to/project --route "explain idempotency"
-python3 rt_developer_agent.py /path/to/project --route "use harness to add a CLI module"
+python3 rt_agent.py /path/to/project --check
+python3 rt_agent.py /path/to/project --route "explain idempotency"
+python3 rt_agent.py /path/to/project --route "use harness to add a CLI module"
 ```
 
 See [`rt-developer/README.md`](rt-developer/README.md) for the Chinese design

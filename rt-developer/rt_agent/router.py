@@ -14,6 +14,7 @@ default.
 from __future__ import annotations
 
 import json
+import random
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -37,9 +38,29 @@ from .services import (
 ProgressFn = Callable[[str], None]
 AnnounceFn = Callable[[str, threading.Event | None], bool]
 
-ANNOUNCE_EXECUTE = "好的，我来处理。"
-ANNOUNCE_HARNESS = "好的，交给执行代理处理。"
-ANNOUNCE_ESCALATE = "升级到执行代理继续处理。"
+EXECUTE_ANNOUNCEMENTS = (
+    "好的，我来处理。",
+    "收到，我来处理一下。",
+    "好的，马上处理。",
+    "没问题，交给我。",
+    "行，我来看看。",
+    "好的，我这就处理。",
+    "收到，马上开始。",
+)
+
+HARNESS_ANNOUNCEMENTS = (
+    "好的，交给执行代理处理。",
+    "收到，这个任务转给执行代理。",
+    "好的，我让执行代理来处理。",
+    "明白，马上交给执行代理。",
+    "好的，这个任务比较复杂，交给执行代理。",
+)
+
+ESCALATE_ANNOUNCEMENTS = (
+    "升级到执行代理继续处理。",
+    "这个任务再交给执行代理继续。",
+    "我切换到执行代理继续处理。",
+)
 
 
 @dataclass
@@ -147,6 +168,8 @@ class Router:
         self.harness_min_confidence = harness_min_confidence
         self.announce_enabled = announce_enabled
         self.rewriter = rewriter
+        self._announce_lock = threading.Lock()
+        self._last_announcement = ""
         self.rewrite_threshold = rewrite_threshold
         self.trace = trace
 
@@ -214,7 +237,7 @@ class Router:
             self.history.add_user(text)
             if self.harness_enabled and self.harness is not None:
                 self._trace("[harness] 用户明确要求使用 harness")
-                self._announce(ANNOUNCE_HARNESS, announce, cancel_event)
+                self._announce(HARNESS_ANNOUNCEMENTS, announce, cancel_event)
                 result = self._run_harness(
                     text, context_text, cancel_event, on_progress, hint
                 )
@@ -223,7 +246,7 @@ class Router:
                 result.meta["explicit_harness"] = True
                 return result
             self._trace("[harness] 用户要求 harness，但后端已禁用；改走 execute_with_llm")
-            self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
+            self._announce(EXECUTE_ANNOUNCEMENTS, announce, cancel_event)
             result = self._run_execute(
                 text, context_messages, context_text, cancel_event, on_progress, hint,
                 announce=announce,
@@ -285,7 +308,7 @@ class Router:
             )
 
         if decision.choice == "execute_with_llm":
-            self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
+            self._announce(EXECUTE_ANNOUNCEMENTS, announce, cancel_event)
             result = self._run_execute(
                 text, context_messages, context_text, cancel_event, on_progress, hint,
                 announce=announce,
@@ -305,7 +328,7 @@ class Router:
                     on_progress,
                     "harness 后端已禁用，改用 execute_with_llm（DeepSeek + 工具）",
                 )
-                self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
+                self._announce(EXECUTE_ANNOUNCEMENTS, announce, cancel_event)
                 result = self._run_execute(
                     text, context_messages, context_text, cancel_event, on_progress, hint,
                     announce=announce,
@@ -323,7 +346,7 @@ class Router:
                     on_progress,
                     "harness 置信度不足，改走 execute_with_llm",
                 )
-                self._announce(ANNOUNCE_EXECUTE, announce, cancel_event)
+                self._announce(EXECUTE_ANNOUNCEMENTS, announce, cancel_event)
                 result = self._run_execute(
                     text, context_messages, context_text, cancel_event, on_progress, hint,
                     announce=announce,
@@ -336,7 +359,7 @@ class Router:
                 if decision_error:
                     result.meta["decision_error"] = decision_error
                 return result
-            self._announce(ANNOUNCE_HARNESS, announce, cancel_event)
+            self._announce(HARNESS_ANNOUNCEMENTS, announce, cancel_event)
             result = self._run_harness(text, context_text, cancel_event, on_progress, hint)
             result.decision = decision.choice
             result.confidence = decision.confidence
@@ -439,7 +462,7 @@ class Router:
                 on_progress,
                 "聚焦修改用完工具步数，升级到 harness 继续完成",
             )
-            self._announce(ANNOUNCE_ESCALATE, announce, cancel_event)
+            self._announce(ESCALATE_ANNOUNCEMENTS, announce, cancel_event)
             note = (
                 "注意：应用先用聚焦修改（execute_with_llm）尝试过，但工具步数用完仍未完成。"
                 "请先检查当前工作区，确认是否已有部分修改，再继续完成任务并验证。"
@@ -560,10 +583,20 @@ class Router:
         if on_progress is not None:
             on_progress(message)
 
-    def _announce(self, phrase: str, announce: AnnounceFn | None,
+    def _pick_announcement(self, options: tuple[str, ...]) -> str:
+        with self._announce_lock:
+            candidates = [item for item in options if item != self._last_announcement]
+            if not candidates:
+                candidates = list(options)
+            phrase = random.choice(candidates)
+            self._last_announcement = phrase
+            return phrase
+
+    def _announce(self, options: tuple[str, ...], announce: AnnounceFn | None,
                   cancel_event: threading.Event | None) -> None:
         if not self.announce_enabled or announce is None:
             return
+        phrase = self._pick_announcement(options)
         self._trace(f"[announce] {phrase}")
         try:
             announce(phrase, cancel_event)

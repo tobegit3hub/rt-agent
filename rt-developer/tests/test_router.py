@@ -4,9 +4,9 @@ import unittest
 
 from rt_agent.errors import AgentError, ToolLoopExhausted
 from rt_agent.router import (
-    ANNOUNCE_ESCALATE,
-    ANNOUNCE_EXECUTE,
-    ANNOUNCE_HARNESS,
+    ESCALATE_ANNOUNCEMENTS,
+    EXECUTE_ANNOUNCEMENTS,
+    HARNESS_ANNOUNCEMENTS,
     History,
     Router,
 )
@@ -359,7 +359,7 @@ class RouterTests(unittest.TestCase):
             announce=lambda text, event: calls.append(text) or True,
         )
         self.assertEqual(result.action, "execute")
-        self.assertIn(ANNOUNCE_EXECUTE, calls)
+        self.assertIn(calls[0], EXECUTE_ANNOUNCEMENTS)
 
     def test_announces_before_harness(self) -> None:
         harness = FakeHarness("harness 完成")
@@ -372,7 +372,19 @@ class RouterTests(unittest.TestCase):
             announce=lambda text, event: calls.append(text) or True,
         )
         self.assertEqual(result.action, "harness")
-        self.assertIn(ANNOUNCE_HARNESS, calls)
+        self.assertIn(calls[0], HARNESS_ANNOUNCEMENTS)
+
+    def test_announcement_phrases_vary(self) -> None:
+        self.assertGreaterEqual(len(EXECUTE_ANNOUNCEMENTS), 3)
+        execute = FakeChat([ChatResult(content="完成一"), ChatResult(content="完成二")])
+        router = make_router(FakeDecision("execute_with_llm"), execute=execute)
+        calls: list[str] = []
+        announce = lambda text, event: calls.append(text) or True
+        router.route("给函数加参数校验", announce=announce)
+        router.route("修一下这个 bug", announce=announce)
+        self.assertIn(calls[0], EXECUTE_ANNOUNCEMENTS)
+        self.assertIn(calls[1], EXECUTE_ANNOUNCEMENTS)
+        self.assertNotEqual(calls[0], calls[1])
 
     def test_announce_can_be_disabled(self) -> None:
         execute = FakeChat([ChatResult(content="完成")])
@@ -448,6 +460,7 @@ class RouterTests(unittest.TestCase):
             summarize_harness=False,
             max_tool_steps=2,
             harness_enabled=True,
+            trace=lambda _msg: None,
         )
         announce_calls: list[str] = []
         result = router.route(
@@ -457,7 +470,9 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(result.action, "harness")
         self.assertEqual(result.decision, "execute_with_harness")
         self.assertTrue(result.meta["escalated"])
-        self.assertIn(ANNOUNCE_ESCALATE, announce_calls)
+        self.assertTrue(
+            any(phrase in ESCALATE_ANNOUNCEMENTS for phrase in announce_calls)
+        )
         self.assertEqual(result.meta["original_decision"], "execute_with_llm")
         self.assertIn("harness 完成", result.text)
         self.assertIn("聚焦修改", harness.prompts[0])

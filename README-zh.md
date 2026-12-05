@@ -65,15 +65,15 @@ brew install ffmpeg
 export ALIYUN_API_KEY=sk-...     # Qwen live / decision / TTS
 export DEEPSEEK_API_KEY=sk-...   # DeepSeek execute + harness
 
-python3 rt_developer_agent.py /path/to/your/project
+python3 rt_agent.py /path/to/your/project
 ```
 
 常用命令：
 
 ```bash
-python3 rt_developer_agent.py /path/to/project --check
-python3 rt_developer_agent.py /path/to/project --route "解释一下什么是幂等"
-python3 rt_developer_agent.py /path/to/project --route "用 harness 创建一个 CLI 模块"
+python3 rt_agent.py /path/to/project --check
+python3 rt_agent.py /path/to/project --route "解释一下什么是幂等"
+python3 rt_agent.py /path/to/project --route "用 harness 创建一个 CLI 模块"
 ```
 
 中文设计说明、完整参数、路由规则和排查方法见
