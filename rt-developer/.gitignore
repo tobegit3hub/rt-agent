@@ -1,0 +1,23 @@
+# local secrets
+.apikey
+.env
+.envrc
+
+# Python
+__pycache__/
+*.py[codz]
+*.pyo
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# local artifacts
+*.pcm
+*.aiff
+*.wav
+sessions/
+
+# tooling caches
+.ruff_cache/

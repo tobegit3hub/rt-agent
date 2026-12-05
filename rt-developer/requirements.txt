@@ -1,0 +1,2 @@
+websockets>=15
+pynput>=1.8
