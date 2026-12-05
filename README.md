@@ -1,12 +1,26 @@
 # rt-agent
 
-**rt-agent** is a real-time, voice-driven coding agent. Speak naturally, keep
-talking while work is in progress, and let a routing layer decide whether a
-request needs a quick local answer, a focused code edit, or a full agent loop.
+English | [简体中文](README-zh.md)
+
+**rt-agent** combines a real-time full-duplex voice model, a low-latency decision
+model, and the Harness coding framework. The real-time agent experience is a
+genuinely new one: speak whenever you like, interrupt whenever you like — instead
+of the classic LM "input + output" loop, you watch the page it builds and listen
+to the spoken summary.
 
 The main implementation lives in [`rt-developer/`](rt-developer/). The original
 minimal microphone-and-speaker demo is kept in
 [`simple-voice-agent/`](simple-voice-agent/).
+
+## Demo
+
+A 30-second screen recording of rt-agent driving a website build end to end:
+
+<video src="videos/rt_agent_develop_website_30s.mov" controls width="720"></video>
+
+Direct link: [`videos/rt_agent_develop_website_30s.mov`](videos/rt_agent_develop_website_30s.mov)
+(H.264/AAC, 30 s, 3.0 MB). Note that GitHub's Markdown renderer strips `<video>`
+tags, so use the link or the file directly to play it locally.
 
 ## Why rt-agent
 
